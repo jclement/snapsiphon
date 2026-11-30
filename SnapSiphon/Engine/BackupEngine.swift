@@ -1246,15 +1246,7 @@ final class BackupEngine: ObservableObject {
             try data.write(to: encURL)
             let md5 = Data(Insecure.MD5.hash(data: data)).base64EncodedString()
             let key = client.fullKey(for: Repo.journalKey(gen: generation, seq: seq))
-            do {
-                try await putMetadataObject(client: client, fileURL: encURL, key: key, md5: md5)
-            } catch S3Error.http(412, _) {
-                // Someone wrote this seq between our check and PUT — possibly
-                // our own earlier timed-out attempt. Next flush's head check
-                // sorts out whose it is; nothing is marked journaled.
-                appendLog("Journal \(generation)/\(seq) already exists — will reconcile on the next flush.", .warning)
-                return false
-            }
+            try await putMetadataObject(client: client, fileURL: encURL, key: key, md5: md5)
             index.markJournaled(records: dirty)
             guard requireHealthyIndex("recording a journal commit") else { return false }
             setRepoPosition(generation: generation, nextSeq: seq + 1, lastHash: Repo.sha256Hex(data))
@@ -1312,33 +1304,23 @@ final class BackupEngine: ObservableObject {
     /// honouring it, so the conditional write is only ever an extra — never
     /// the thing the single-writer guarantee rests on.
     private func putMetadataObject(client: S3Client, fileURL: URL, key: String, md5: String) async throws {
+        func create(conditional: Bool) async throws {
+            do {
+                try await client.createObject(fileURL: fileURL, key: key,
+                                              contentType: "application/age", contentMD5: md5,
+                                              ifNoneMatch: conditional, tempDir: tempDir)
+            } catch S3Error.occupied {
+                repoConflict = "A different writer already created repository metadata at this position. Same-folder multi-device backup is not supported; backup is blocked."
+                throw S3Error.malformedResponse(repoConflict!)
+            }
+        }
         let conditional = !UserDefaults.standard.bool(forKey: conditionalPutUnsupportedKey())
         do {
-            try await S3Client.withRetries {
-                try await client.putObject(fileURL: fileURL, key: key,
-                                           contentType: "application/age", contentMD5: md5,
-                                           ifNoneMatch: conditional)
-            }
-        } catch S3Error.http(412, _) where conditional {
-            // A timed-out request may actually have landed. Adopt only an
-            // exact byte-for-byte match; any other occupant is a hard writer
-            // conflict.
-            let existingURL = tempDir.appendingPathComponent("metadata-existing-\(UUID().uuidString).age")
-            defer { try? FileManager.default.removeItem(at: existingURL) }
-            try await client.getObject(key: key, to: existingURL)
-            if try Repo.sha256Hex(fileAt: existingURL) == Repo.sha256Hex(fileAt: fileURL) {
-                return
-            }
-            repoConflict = "A different writer already created repository metadata at this position. Same-folder multi-device backup is not supported; backup is blocked."
-            throw S3Error.malformedResponse(repoConflict!)
+            try await create(conditional: conditional)
         } catch S3Error.http(let code, let body) where conditional && Self.rejectsConditionalPut(code: code, body: body) {
             UserDefaults.standard.set(true, forKey: conditionalPutUnsupportedKey())
             appendLog("This provider doesn't support conditional writes — using plain journal writes from now on (the pre-write ownership check and post-write read-back still apply).", .info)
-            try await S3Client.withRetries {
-                try await client.putObject(fileURL: fileURL, key: key,
-                                           contentType: "application/age", contentMD5: md5,
-                                           ifNoneMatch: false)
-            }
+            try await create(conditional: false)
         }
         // Read the key back immediately so a same-sequence overwrite visible
         // now becomes a hard conflict instead of a silently advanced local
@@ -1830,9 +1812,9 @@ final class BackupEngine: ObservableObject {
     /// Egress-free backup verification: pages ListObjectsV2 over `objects/`
     /// (~10 requests per 10k blobs, zero downloads) and checks every uploaded
     /// record's blob exists remotely with the expected size. Missing or
-    /// wrong-size blobs are re-queued for upload (same UUID, so the repair is
-    /// an overwrite-in-place on versioned buckets, a fresh version on locked
-    /// ones). ETags are ignored — the repository stores its own hashes.
+    /// wrong-size blobs are re-queued. The repair checks the blob's content
+    /// first and only writes if it's really bad: in place where storage allows
+    /// it, under a new name where it doesn't (see `BlobStore`). ETags are ignored — the repository stores its own hashes.
     func verifyBackups() async {
         guard !verifying, !phase.isActive, runTask == nil, pipelineTask == nil else { return }
         guard let index, let client = makeClient() else {
@@ -2009,10 +1991,12 @@ final class BackupEngine: ObservableObject {
         meter.reset()
         appendLog("Backup started.", .info)
 
-        let processor = AssetProcessor(photos: photos, client: client, recipients: recipients,
-                                       tempDir: tempDir, saltHex: salt,
-                                       shardedLayout: repoSharded,
-                                       allowHidden: settings.includeHidden)
+        let blobs = BlobStore(client: client, recipients: recipients,
+                              identity: keyManager.exportSecret().flatMap { try? Age.Identity(bech32: $0) },
+                              tempDir: tempDir, saltHex: salt, shardedLayout: repoSharded,
+                              knownName: { [index] in index?.blobName(forPlaintextHash: $0) })
+        let processor = AssetProcessor(photos: photos, client: client, tempDir: tempDir,
+                                       blobs: blobs, allowHidden: settings.includeHidden)
 
         let draining = drainingTask
         drainingTask = nil
@@ -2263,10 +2247,14 @@ final class BackupEngine: ObservableObject {
         let rid = record.localIdentifier
         beginSlot(record)
         do {
+            // Verify flagged this blob, so its presence alone proves nothing.
+            // The marker stays on the row until the blob is settled, so a
+            // crash mid-repair can't turn it back into a trusted one.
+            let forceUpload = record.lastError?.hasPrefix("Verify:") ?? false
             var uploaded = record
             uploaded.state = .uploading
             uploaded.uploadedAt = nil
-            uploaded.lastError = nil
+            uploaded.lastError = forceUpload ? record.lastError : nil
             index.upsert(uploaded)
             guard requireHealthyIndex("marking an upload in progress") else {
                 runAbortReason = "Local index failed; backup stopped before uploading more data."
@@ -2274,9 +2262,6 @@ final class BackupEngine: ObservableObject {
                 return
             }
 
-            // A record requeued by Verify has a size mismatch — the HEAD-skip
-            // would just re-mark the bad blob as fine, so force the upload.
-            let forceUpload = record.lastError?.hasPrefix("Verify:") ?? false
             let result = try await processor.process(
                 record, forceUpload: forceUpload, bytesPerSecond: bytesPerSecond,
                 onMeta: { filename, size in
@@ -2300,6 +2285,7 @@ final class BackupEngine: ObservableObject {
             // the journal entry follows at the next flush (upload-before-
             // commit; a crash in between strands only an ignorable orphan).
             uploaded.state = .uploaded
+            uploaded.lastError = nil
             uploaded.uuid = result.uuid          // salted content address
             uploaded.filename = result.filename
             uploaded.byteSize = result.encryptedBytes
@@ -2313,6 +2299,14 @@ final class BackupEngine: ObservableObject {
                 runAbortReason = "Local index failed after upload; the unreferenced encrypted blob is safe to ignore, and backup has stopped."
                 endSlot(rid)
                 return
+            }
+            if let old = result.replacedUUID {
+                index.repointTwins(from: old, to: result.uuid,
+                                   plaintextHash: result.plaintextHash,
+                                   ciphertextHash: result.ciphertextHash,
+                                   byteSize: result.encryptedBytes,
+                                   excluding: rid)
+                appendLog("\(result.filename): the stored copy couldn't be verified and storage won't replace it, so a good copy is kept under a new name.", .warning)
             }
             if !result.alreadyPresent {
                 // Any write to a content-addressed blob changes its randomized

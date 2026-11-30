@@ -56,6 +56,7 @@ final class BackupIndex {
         }
         db.exec("CREATE INDEX IF NOT EXISTS idx_state ON assets(state);")
         db.exec("CREATE INDEX IF NOT EXISTS idx_journaled ON assets(journaled);")
+        db.exec("CREATE INDEX IF NOT EXISTS idx_plaintextHash ON assets(plaintextHash);")
         db.exec("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);")
         // Crash recovery: mid-flight rows go back to pending (blobs from a PUT
         // that finished without being recorded are ignorable orphans).
@@ -206,6 +207,34 @@ final class BackupIndex {
                 """,
                 [.text(plaintextHash), .text(ciphertextHash), .int(byteSize),
                  .text(uuid), .text(localIdentifier)])
+        }
+    }
+
+    /// Content had to move to another blob name because its old address holds
+    /// an unusable object that can't be replaced. Every settled row with the
+    /// same content follows it, and is re-journaled. Rows still queued find
+    /// the new blob themselves when they're processed.
+    func repointTwins(from oldUUID: String, to newUUID: String, plaintextHash: String,
+                      ciphertextHash: String, byteSize: Int64,
+                      excluding localIdentifier: String) {
+        queue.sync {
+            db.exec("""
+                UPDATE assets SET uuid=?, plaintextHash=?, ciphertextHash=?, byteSize=?, journaled=0
+                WHERE uuid=? AND localIdentifier != ? AND state IN ('uploaded','deleted')
+                  AND (plaintextHash IS NULL OR plaintextHash=?);
+                """,
+                [.text(newUUID), .text(plaintextHash), .text(ciphertextHash), .int(byteSize),
+                 .text(oldUUID), .text(localIdentifier), .text(plaintextHash)])
+        }
+    }
+
+    /// The blob name most recently recorded for this exact content.
+    func blobName(forPlaintextHash hash: String) -> String? {
+        queue.sync {
+            (try? db.query("""
+                SELECT uuid FROM assets WHERE plaintextHash=? AND uuid != '' AND state='uploaded'
+                ORDER BY uploadedAt DESC LIMIT 1;
+                """, [.text(hash)]) { $0.text(0) })?.first
         }
     }
 

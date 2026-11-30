@@ -114,6 +114,14 @@ enum Repo {
         return mac.map { String(format: "%02x", $0) }.joined()
     }
 
+    /// Fallback blob name for content whose usual address is stuck holding an
+    /// unusable object that storage won't let us replace. Deterministic, so a
+    /// repeated repair finds its earlier copy. Readers need no special case:
+    /// they always use the name recorded in the journal or checkpoint.
+    static func alternateBlobName(saltHex: String, plaintextHash: String, attempt: Int) -> String {
+        blobName(saltHex: saltHex, plaintextHash: "\(plaintextHash)/alternate-\(attempt)")
+    }
+
     static func dataFromHex(_ hex: String) -> Data {
         var data = Data(capacity: hex.count / 2)
         var index = hex.startIndex

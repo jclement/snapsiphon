@@ -7,13 +7,8 @@ import CryptoKit
 struct AssetProcessor {
     let photos: PhotoLibrary
     let client: S3Client
-    let recipients: [Age.Recipient]
     let tempDir: URL
-    /// The repository's blob-naming salt (hex). Blob names are
-    /// HMAC(salt, sha256(content)) — deterministic per repo, opaque outside it.
-    let saltHex: String
-    /// Whether blob keys use the sharded objects/ab/… layout.
-    let shardedLayout: Bool
+    let blobs: BlobStore
     /// Whether Hidden-album assets may be exported (mirrors the setting).
     let allowHidden: Bool
 
@@ -32,6 +27,7 @@ struct AssetProcessor {
         var plaintextHash: String
         var ciphertextHash: String
         var alreadyPresent: Bool
+        var replacedUUID: String?     // see BlobStore.Stored
     }
 
     /// Hashes produced in the single encrypt pass: sha256 of the source (for
@@ -52,11 +48,7 @@ struct AssetProcessor {
                  progress: @escaping (Double) -> Void) async throws -> Result {
         let token = UUID().uuidString
         let originalURL = tempDir.appendingPathComponent("\(token).orig")
-        let encryptedURL = tempDir.appendingPathComponent("\(token).age")
-        defer {
-            try? FileManager.default.removeItem(at: originalURL)
-            try? FileManager.default.removeItem(at: encryptedURL)
-        }
+        defer { try? FileManager.default.removeItem(at: originalURL) }
 
         // 1. Export the untouched original (learns the real filename/size,
         //    deferred from scan time). A "#live"-suffixed record means this
@@ -88,52 +80,18 @@ struct AssetProcessor {
             throw S3Error.objectTooLarge(estimatedCiphertext)
         }
 
-        // 2. Hash the plaintext (fast local read) — its salted HMAC IS the
-        //    blob name, so identical content always maps to the same key.
-        //    Records that already carry a name keep it (stability).
-        let plainHash = try Repo.sha256Hex(fileAt: originalURL)
-        let uuid = record.uuid.isEmpty ? Repo.blobName(saltHex: saltHex, plaintextHash: plainHash)
-                                       : record.uuid
-        let key = client.fullKey(for: Repo.objectKey(uuid: uuid, sharded: shardedLayout))
-
-        // 3. Skip if the blob is already there: a crashed previous attempt, or
-        //    a different asset with identical bytes (dedup). One cheap HEAD.
-        //    `forceUpload` (verify found a bad blob) bypasses the shortcut so
-        //    the repair actually re-uploads.
-        //    A provider that omits Content-Length on HEAD leaves the size
-        //    unverified; record 0 (the same "unknown" the upload path uses
-        //    below), never a -1 sentinel.
-        if !forceUpload,
-           let remote = try await S3Client.withRetries(onRetry: onRetry, { try await client.headObject(key: key) }) {
-            return Result(uuid: uuid, encryptedBytes: remote.size ?? 0, originalBytes: exported.byteSize,
-                          filename: exported.filename,
-                          plaintextHash: plainHash,
-                          ciphertextHash: record.ciphertextHash ?? "",
-                          alreadyPresent: true)
-        }
-
-        // 4. Encrypt to age, streaming chunk by chunk, computing the remaining
-        //    digests in the same pass.
-        onPhase?(.encrypting)
-        let digests = try Self.encryptFile(at: originalURL, to: encryptedURL, recipients: recipients)
-        let size = (try? FileManager.default.attributesOfItem(atPath: encryptedURL.path)[.size] as? Int64) ?? nil
-
-        // 5. Upload the ciphertext (throttled when a speed limit is set;
-        //    retried on transient errors — the encrypted temp is on disk, so a
-        //    retry costs no re-export or re-encrypt).
-        onPhase?(.uploading)
-        try await S3Client.withRetries(onRetry: onRetry) {
-            try await client.putObject(fileURL: encryptedURL, key: key,
-                                       contentType: "application/age",
-                                       contentMD5: digests.ciphertextMD5Base64,
-                                       bytesPerSecond: bytesPerSecond,
-                                       progress: progress)
-        }
-        return Result(uuid: uuid, encryptedBytes: size ?? 0, originalBytes: exported.byteSize,
+        // 2. Hash, dedup, encrypt and upload.
+        let stored = try await blobs.store(
+            plaintextURL: originalURL, record: record, forceUpload: forceUpload,
+            bytesPerSecond: bytesPerSecond, onPhase: onPhase, onRetry: onRetry,
+            progress: progress)
+        return Result(uuid: stored.uuid, encryptedBytes: stored.encryptedBytes,
+                      originalBytes: exported.byteSize,
                       filename: exported.filename,
-                      plaintextHash: digests.plaintextSHA256,
-                      ciphertextHash: digests.ciphertextSHA256,
-                      alreadyPresent: false)
+                      plaintextHash: stored.plaintextHash,
+                      ciphertextHash: stored.ciphertextHash ?? record.ciphertextHash ?? "",
+                      alreadyPresent: stored.alreadyPresent,
+                      replacedUUID: stored.replacedUUID)
     }
 
     /// Stream `source` through the age encryptor into `destination`.

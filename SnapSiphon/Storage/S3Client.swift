@@ -64,6 +64,8 @@ enum S3Error: Error, LocalizedError {
     case network(String)
     case malformedResponse(String)
     case objectTooLarge(Int64)
+    /// A create-once key already holds different content.
+    case occupied(String)
 
     var errorDescription: String? {
         switch self {
@@ -74,6 +76,7 @@ enum S3Error: Error, LocalizedError {
         case .malformedResponse(let m): return "Storage returned an invalid S3 response: \(m)"
         case .objectTooLarge(let bytes):
             return "This file would require a \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) single upload, above SnapSiphon's 5 GB limit. Multipart upload is not implemented yet."
+        case .occupied(let key): return "Storage already holds different content at \(key)."
         }
     }
 }
@@ -169,6 +172,29 @@ final class S3Client {
         } else {
             let (data, response) = try await session.upload(for: request, fromFile: fileURL, delegate: delegate)
             try Self.validate(response: response, data: data)
+        }
+    }
+
+    /// Create a write-once object, treating it as written if the bucket
+    /// already holds exactly these bytes: a PUT can land and lose its
+    /// response, after which append-only storage refuses the retry. Different
+    /// bytes behind a refusal throw `.occupied`; every other failure rethrows.
+    func createObject(fileURL: URL, key: String, contentType: String, contentMD5: String,
+                      ifNoneMatch: Bool, tempDir: URL) async throws {
+        do {
+            try await Self.withRetries {
+                try await putObject(fileURL: fileURL, key: key, contentType: contentType,
+                                    contentMD5: contentMD5, ifNoneMatch: ifNoneMatch)
+            }
+        } catch {
+            let refused = Self.mayMeanOccupied(error)
+            guard refused || Self.isTransient(error) else { throw error }
+            let existingURL = tempDir.appendingPathComponent("existing-\(UUID().uuidString).age")
+            defer { try? FileManager.default.removeItem(at: existingURL) }
+            // Absent or unreadable: the original failure is the real one.
+            guard (try? await getObject(key: key, to: existingURL)) != nil else { throw error }
+            if try Repo.sha256Hex(fileAt: existingURL) == Repo.sha256Hex(fileAt: fileURL) { return }
+            throw refused ? S3Error.occupied(key) : error
         }
     }
 
@@ -354,6 +380,15 @@ final class S3Client {
         guard (200..<300).contains(http.statusCode) else {
             throw S3Error.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
         }
+    }
+
+    /// Whether a refused PUT could mean "that key already exists". Providers
+    /// disagree: 412 for a failed precondition, 409 for a conflict, 403 for an
+    /// append-only bucket or key. 403 also covers bad credentials and quotas,
+    /// so callers must look at the key itself before believing it.
+    static func mayMeanOccupied(_ error: Error) -> Bool {
+        guard case S3Error.http(let code, _) = error else { return false }
+        return code == 403 || code == 409 || code == 412
     }
 
     // MARK: Transient-error retries
