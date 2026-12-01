@@ -401,18 +401,21 @@ final class MultipartUploadTests: XCTestCase {
         return try BackupIndex(directory: url)
     }
 
-    private func blobStore(_ client: S3Client) -> BlobStore {
-        BlobStore(client: client, recipients: [identity.recipient], identity: nil,
+    private func blobStore(_ client: S3Client, withIdentity: Bool = false) -> BlobStore {
+        BlobStore(client: client, recipients: [identity.recipient],
+                  identity: withIdentity ? identity : nil,
                   work: WorkFolders(emptying: dir.appendingPathComponent("work")), saltHex: salt, shardedLayout: true)
     }
 
     private func store(_ client: S3Client) async throws -> BlobStore.Stored {
         try await blobStore(client).store(
-            plaintextURL: video,
-            record: AssetRecord(localIdentifier: "a", uuid: "", state: .pending, mediaType: .video,
-                                filename: "video.mov", byteSize: 1, createdAt: nil,
-                                uploadedAt: nil, lastError: nil),
-            forceUpload: false)
+            plaintextURL: video, record: newRecord, forceUpload: false)
+    }
+
+    private var newRecord: AssetRecord {
+        AssetRecord(localIdentifier: "a", uuid: "", state: .pending, mediaType: .video,
+                    filename: "video.mov", byteSize: 1, createdAt: nil,
+                    uploadedAt: nil, lastError: nil)
     }
 
     private func recorded(_ index: BackupIndex) -> [MultipartRecord] {
@@ -954,6 +957,241 @@ final class MultipartUploadTests: XCTestCase {
             XCTAssertEqual(FakeBucket.with { $0.completes }, 1)
             XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0)
             try await waitForAbort()
+        }
+    }
+
+    // MARK: Uploading in one piece
+
+    /// `limits` with the setting on or off. Every test file fits in one PUT.
+    private func limits(inOnePiece: Bool, maximumSinglePut: Int64 = 5_000) -> UploadLimits {
+        var settings = BackupSettings()
+        settings.singlePutUploads = inOnePiece
+        return settings.uploadLimits(from: UploadLimits(multipartThreshold: 1_000, partSize: 500,
+                                                        maximumSinglePut: maximumSinglePut))
+    }
+
+    private func assertNoMultipart(file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertEqual(FakeBucket.with { $0.initiateRequests }, 0, file: file, line: line)
+        XCTAssertEqual(FakeBucket.with { $0.partAttempts }, [], file: file, line: line)
+        XCTAssertEqual(FakeBucket.with { $0.completes }, 0, file: file, line: line)
+    }
+
+    func testOnePieceSettingChangesOnlyTheThreshold() {
+        var settings = BackupSettings()
+        for value in [nil, false] {
+            settings.singlePutUploads = value
+            XCTAssertEqual(settings.uploadLimits().multipartThreshold, 64 * 1_048_576)
+        }
+        settings.singlePutUploads = true
+        let (on, normal) = (settings.uploadLimits(), UploadLimits())
+        XCTAssertEqual(on.multipartThreshold, 5_000_000_000)
+        XCTAssertEqual(on.maximumSinglePut, 5_000_000_000)
+        XCTAssertEqual(on.partSize, normal.partSize)
+        XCTAssertEqual(on.maximumParts, normal.maximumParts)
+        XCTAssertEqual(on.maximumObject, normal.maximumObject)
+    }
+
+    func testOnePieceSettingReachesTheClientWithoutChangingTheDestination() throws {
+        let config = FakeBucket.client().config
+        let index = try makeIndex()
+        var settings = BackupSettings()
+        func client() -> S3Client {
+            BackupEngine.client(config: config,
+                                credentials: S3Credentials(accessKeyID: "id", secretAccessKey: "secret"),
+                                settings: settings, ledger: index)
+        }
+        let off = client()
+        settings.singlePutUploads = true
+        let on = client()
+        XCTAssertEqual(off.limits.multipartThreshold, 64 * 1_048_576)
+        XCTAssertEqual(on.limits.multipartThreshold, 5_000_000_000)
+        XCTAssertEqual(off.config, on.config)
+        XCTAssertEqual(off.config.destinationID, on.config.destinationID)
+        XCTAssertTrue(off.ledger === index && on.ledger === index, "Earlier uploads can still be settled")
+    }
+
+    func testOnePieceLimitsAreExact() async throws {
+        // The file is 2,000 bytes. With it on, the normal threshold has no effect.
+        for (inOnePiece, limit, usesMultipart) in [(true, Int64(2_000), false), (true, 1_999, true)] {
+            FakeBucket.reset()
+            try await uploadRaw(limits: limits(inOnePiece: inOnePiece, maximumSinglePut: limit))
+            XCTAssertEqual(FakeBucket.with { $0.initiated }, usesMultipart ? 1 : 0, "\(limit)")
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, usesMultipart ? 0 : 1, "\(limit)")
+            XCTAssertEqual(FakeBucket.with { $0.objects["/photos/p/raw"] }, content)
+        }
+        for (threshold, usesMultipart) in [(Int64(2_000), false), (1_999, true)] {
+            FakeBucket.reset()
+            try await uploadRaw(limits: BackupSettings().uploadLimits(
+                from: UploadLimits(multipartThreshold: threshold, partSize: 500)))
+            XCTAssertEqual(FakeBucket.with { $0.initiated }, usesMultipart ? 1 : 0, "\(threshold)")
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, usesMultipart ? 0 : 1, "\(threshold)")
+        }
+    }
+
+    /// Storage that takes a PUT but refuses a step of multipart. With the
+    /// setting off, none of these can store the file.
+    func testOnePieceWorksWhereAnyMultipartStepIsRefused() async throws {
+        let refusals: [(String, Int, (inout FakeBucket.State) -> Void)] = [
+            ("start", 401, { $0.initiateFailure = (401, "") }),
+            ("part", 403, { $0.failingParts = [1: 99]; $0.failingPartStatus = 403 }),
+            ("part", 404, { $0.failingParts = [1: 99]; $0.failingPartStatus = 404 }),
+            ("Complete", 403, { $0.completeFaults = [.fail(403)] }),
+            ("Complete", 404, { $0.completeFaults = [.fail(404)] }),
+        ]
+        for (step, status, refuse) in refusals {
+            FakeBucket.reset()
+            FakeBucket.with(refuse)
+            await assertFails(status: status) { _ = try await store(limits: limits(inOnePiece: false)) }
+            XCTAssertTrue(FakeBucket.with { $0.objects }.isEmpty, "\(step) \(status)")
+            if step != "start" { try await waitForAbort() }
+        }
+        for (step, status, refuse) in refusals + [("start", 403, { $0.initiateFailure = (403, "") })] {
+            FakeBucket.reset()
+            FakeBucket.with(refuse)
+            let stored = try await store(limits: limits(inOnePiece: true))
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 1, "\(step) \(status)")
+            assertNoMultipart()
+            XCTAssertFalse(stored.alreadyPresent)
+            try assertStored(stored)
+        }
+    }
+
+    /// Interrupted with the setting off, then switched on. The old upload is
+    /// settled before we look at the key, so it can't be sent twice.
+    func testSwitchingToOnePieceSettlesTheOldUploadFirst() async throws {
+        for storedFirst in [true, false] {
+            FakeBucket.reset()
+            let index = try makeIndex()
+            let key = "p/\(Repo.objectKey(uuid: primary, sharded: true))"
+            let client = FakeBucket.client(limits: limits(inOnePiece: true), ledger: index)
+            try index.recordUpload(MultipartRecord(destination: client.config.destinationID,
+                                                   key: key, uploadID: "old"))
+            let blob = try Age.encrypt(content, to: [identity.recipient])
+            FakeBucket.with {
+                $0.uploads["old"] = FakeBucket.Upload(key: path(primary), parts: [1: blob])
+                $0.heldCompletes["old"] = storedFirst
+                $0.beforePut = { _ in
+                    XCTAssertEqual(FakeBucket.with { $0.aborts }, 1, "Settled before the PUT")
+                }
+            }
+            let stored = try await store(client)
+            XCTAssertEqual(stored.uuid, primary)
+            XCTAssertEqual(stored.alreadyPresent, storedFirst)
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, storedFirst ? 0 : 1)
+            XCTAssertEqual(FakeBucket.with { $0.accepted }, [path(primary)], "One copy")
+            XCTAssertEqual(recorded(index), [])
+            assertNoMultipart()
+        }
+    }
+
+    /// Append-only storage can refuse Abort, so the old Complete can land just
+    /// before the PUT. With the private key it's proven. Without it, a second
+    /// copy is kept, as when multipart follows multipart.
+    func testSwitchingToOnePieceWhereAbortIsRefused() async throws {
+        for (lands, withIdentity) in [(false, false), (true, true), (true, false)] {
+            FakeBucket.reset()
+            let index = try makeIndex()
+            let client = FakeBucket.client(limits: limits(inOnePiece: true), ledger: index)
+            let key = "p/\(Repo.objectKey(uuid: primary, sharded: true))"
+            try index.recordUpload(MultipartRecord(destination: client.config.destinationID,
+                                                   key: key, uploadID: "old"))
+            let old = try Age.encrypt(content, to: [identity.recipient])
+            FakeBucket.with {
+                $0.refuseAbort = true
+                $0.uploads["old"] = FakeBucket.Upload(key: path(primary), parts: [1: old])
+                $0.heldCompletes["old"] = true
+                $0.beforePut = { _ in
+                    XCTAssertEqual(FakeBucket.with { $0.aborts }, 1, "Tried before the PUT")
+                    if lands { FakeBucket.with { FakeBucket.deliverHeldCompletes(&$0) } }
+                }
+            }
+            let stored = try await blobStore(client, withIdentity: withIdentity).store(
+                plaintextURL: video, record: newRecord, forceUpload: false)
+            assertNoMultipart()
+            try assertStored(stored)
+            let hasTwoCopies = lands && !withIdentity
+            XCTAssertEqual(stored.uuid == primary, !hasTwoCopies)
+            XCTAssertEqual(stored.alreadyPresent, lands && withIdentity)
+            XCTAssertEqual(FakeBucket.with { $0.objects.count }, hasTwoCopies ? 2 : 1)
+            if lands { XCTAssertEqual(FakeBucket.with { $0.objects[path(primary)] }, old) }
+        }
+    }
+
+    /// The whole sequence: pausing a real upload, then resuming with the other
+    /// method, in both directions.
+    func testSwitchingBetweenMethodsAfterAPauseKeepsOneCopy() async throws {
+        for startsInOnePiece in [false, true] {
+            FakeBucket.reset()
+            let index = try makeIndex()
+            let before = FakeBucket.client(limits: limits(inOnePiece: startsInOnePiece), ledger: index)
+            let after = FakeBucket.client(limits: limits(inOnePiece: !startsInOnePiece), ledger: index)
+            if startsInOnePiece {
+                FakeBucket.with { $0.holdPuts = 1; $0.heldPutError = .cancelled }
+                do {
+                    _ = try await store(before)
+                    XCTFail("The PUT was cancelled")
+                } catch let error as URLError { XCTAssertEqual(error.code, .cancelled) }
+                XCTAssertEqual(recorded(index), [])
+                // The server had the whole file, and stores it as the new
+                // upload starts.
+                FakeBucket.with { $0.beforeInitiateReply = { FakeBucket.deliverHeldPuts() } }
+            } else {
+                FakeBucket.with { $0.partDelay = 0.2 }
+                let upload = Task { try await self.store(before) }
+                try await waitUntil("first part") { FakeBucket.with { !$0.partAttempts.isEmpty } }
+                upload.cancel()
+                do {
+                    _ = try await upload.value
+                    XCTFail("The upload was cancelled")
+                } catch {
+                    XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled,
+                                  "\(error)")
+                }
+                // Nothing can be left to arrive during the next part of the test.
+                try await waitUntil("abort") { self.recorded(index).isEmpty }
+            }
+            let puts = FakeBucket.with { $0.plainPuts }
+            let stored = try await blobStore(after, withIdentity: true).store(
+                plaintextURL: video, record: newRecord, forceUpload: false)
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts } - puts, startsInOnePiece ? 0 : 1)
+            XCTAssertEqual(stored.uuid, primary)
+            XCTAssertEqual(stored.alreadyPresent, startsInOnePiece)
+            XCTAssertEqual(FakeBucket.with { $0.accepted }, [path(primary)], "One copy")
+            try assertStored(stored)
+            try await waitUntil("settled") { self.recorded(index).isEmpty }
+        }
+    }
+
+    func testRepairsWorkInOnePiece() async throws {
+        let junk = Data("junk".utf8)
+        for canOverwrite in [true, false] {
+            FakeBucket.reset()
+            FakeBucket.with { $0.allowOverwrite = canOverwrite; $0.objects[path(primary)] = junk }
+            let stored = try await store(limits: limits(inOnePiece: true), withIdentity: true, flagged: true)
+            XCTAssertEqual(stored.replacedUUID, canOverwrite ? nil : primary)
+            XCTAssertEqual(stored.uuid == primary, canOverwrite)
+            if !canOverwrite { XCTAssertEqual(FakeBucket.with { $0.objects[path(primary)] }, junk) }
+            assertNoMultipart()
+            try assertStored(stored)
+        }
+    }
+
+    /// Another upload takes the key after our HEAD.
+    func testTakenKeyIsProvenInOnePiece() async throws {
+        let existing = try Age.encrypt(content, to: [identity.recipient])
+        for status in [403, 409, 412] {
+            FakeBucket.reset()
+            let key = path(primary)
+            FakeBucket.with {
+                $0.refusal = status
+                $0.beforePut = { _ in FakeBucket.with { $0.objects[key] = existing } }
+            }
+            let stored = try await store(limits: limits(inOnePiece: true), withIdentity: true)
+            XCTAssertEqual(stored.uuid, primary)
+            XCTAssertTrue(stored.alreadyPresent)
+            XCTAssertEqual(stored.ciphertextHash, Repo.sha256Hex(existing))
+            XCTAssertEqual(FakeBucket.with { $0.objects }, [key: existing], "No second copy")
+            assertNoMultipart()
         }
     }
 

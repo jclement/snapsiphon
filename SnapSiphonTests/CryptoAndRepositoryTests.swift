@@ -148,6 +148,56 @@ final class CryptoAndRepositoryTests: XCTestCase {
         }
     }
 
+    /// Saved by running each version's own BackupSettings code.
+    func testSettingsFromEarlierVersionsLoadWithOnePieceUploadsOff() throws {
+        let defaults = """
+        {"autoStartOnLaunch":false,BACKGROUND"chunkRetryLimit":3,"deleteGraceDays":30,"favoritesOnly":false,\
+        "includePhotos":true,"includeVideos":true,"keepScreenOnWhileUploading":true,"lowBatteryThreshold":0.2,\
+        "parallelUploads":3,"pauseOnLowBattery":true,"propagateDeletes":false,"reminderDays":0,\
+        "runInLowPowerMode":false,"speedLimitMBps":0,"wifiOnly":true}
+        """
+        let changed = """
+        {"autoStartOnLaunch":true,BACKGROUND"backupCutoff":700000000,"backupHiddenPhotos":true,\
+        "backupLivePhotoMovies":true,"checkpointEvery":30,"chunkRetryLimit":7,"deleteGraceDays":90,\
+        "favoritesOnly":true,"includePhotos":false,"includeVideos":false,"journalEvery":50,\
+        "keepScreenOnWhileUploading":false,"lowBatteryThreshold":0.4,"parallelUploads":5,\
+        "pauseOnLowBattery":false,"pewPewMode":true,"propagateDeletes":true,"reminderDays":4,\
+        "runInLowPowerMode":true,"speedLimitMBps":12.5,"wifiOnly":false}
+        """
+        let key = "SnapSiphon.settings.v1"
+        let previous = UserDefaults.standard.data(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        // Only 0.2.6 had backgroundBackup. 1.0.0 saved the rest the same way.
+        for background in ["\"backgroundBackup\":true,", ""] {
+            for saved in [defaults, changed] {
+                let json = Data(saved.replacingOccurrences(of: "BACKGROUND", with: background).utf8)
+                UserDefaults.standard.set(json, forKey: key)
+                var settings = BackupSettings.load()
+                XCTAssertNil(settings.singlePutUploads)
+                XCTAssertFalse(settings.uploadsInOnePiece)
+
+                // Every value is kept, compared as saved rather than by name.
+                var original = try XCTUnwrap(JSONSerialization.jsonObject(with: json) as? NSDictionary
+                                             as? [String: AnyHashable])
+                original["backgroundBackup"] = nil
+                func resaved() throws -> [String: AnyHashable] {
+                    settings.save()
+                    let data = try XCTUnwrap(UserDefaults.standard.data(forKey: key))
+                    return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: AnyHashable])
+                }
+                XCTAssertEqual(try resaved(), original)
+
+                for isOn in [true, false] {
+                    settings.singlePutUploads = isOn
+                    original["singlePutUploads"] = isOn
+                    XCTAssertEqual(try resaved(), original)
+                    XCTAssertEqual(BackupSettings.load(), settings)
+                    XCTAssertEqual(BackupSettings.load().uploadsInOnePiece, isOn)
+                }
+            }
+        }
+    }
+
     @MainActor
     func testOldBackgroundTasksAreCancelledOnlyOnce() throws {
         let suite = "background-tasks-\(UUID().uuidString)"

@@ -547,7 +547,15 @@ final class BackupEngine: ObservableObject {
 
     func makeClient() -> S3Client? {
         guard !demoMode, s3Config.isComplete, let creds = S3CredentialStore.load() else { return nil }
-        return S3Client(config: s3Config, credentials: creds, ledger: index)
+        return Self.client(config: s3Config, credentials: creds, settings: settings, ledger: index)
+    }
+
+    /// A backup keeps its client until it's paused or finishes, so a file never
+    /// changes upload method partway through.
+    nonisolated static func client(config: S3Config, credentials: S3Credentials,
+                                   settings: BackupSettings, ledger: MultipartLedger?) -> S3Client {
+        S3Client(config: config, credentials: credentials,
+                 limits: settings.uploadLimits(), ledger: ledger)
     }
 
     func testConnection() async -> Result<Void, Error> {

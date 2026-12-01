@@ -26,6 +26,20 @@ struct BackupSettings: Codable, Equatable {
     var parallelUploads: Int = 3            // 1…8
     var speedLimitMBps: Double = 0          // 0 = unlimited
     var chunkRetryLimit: Int = 3
+    /// Send every file that fits in one PUT that way, for storage that can't
+    /// handle multipart uploads. Not part of `S3Config`, as it doesn't change
+    /// where backups go.
+    var singlePutUploads: Bool? = nil
+    var uploadsInOnePiece: Bool { singlePutUploads ?? false }
+
+    /// `limits`, changed to suit these settings. Larger files still use
+    /// multipart, as they can't be sent any other way.
+    func uploadLimits(from limits: UploadLimits = UploadLimits()) -> UploadLimits {
+        guard uploadsInOnePiece else { return limits }
+        var limits = limits
+        limits.multipartThreshold = limits.maximumSinglePut
+        return limits
+    }
 
     // Network conditions
     var wifiOnly: Bool = true

@@ -189,6 +189,12 @@ struct SettingsView: View {
                                   spokenValue: { $0 == 0 ? "Unlimited" : "\(Int($0)) megabytes per second" }) {
                             $0 == 0 ? "∞" : String(format: "%.0f MB/s", $0)
                         }
+                        Divider().overlay(Theme.hairline)
+                        ToggleRow(title: "Upload large files in one piece",
+                                  subtitle: "Only for storage that can't handle uploads in parts. Files up to 5 GB are sent in one go, and sent again in full if interrupted. Some servers and proxies limit upload size. Changes apply when a backup starts or resumes.",
+                                  isOn: Binding(
+                                    get: { engine.settings.uploadsInOnePiece },
+                                    set: { engine.settings.singlePutUploads = $0 }))
                     }
 
                     knobGroup("Conditions") {
