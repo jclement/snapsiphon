@@ -839,8 +839,12 @@ final class MultipartUploadTests: XCTestCase {
         }
 
         func resume() {
-            lock.withLock { isPaused = false }
-            queue.resume()
+            // Resuming a queue that was never paused is a crash.
+            let wasPaused = lock.withLock {
+                defer { isPaused = false }
+                return isPaused
+            }
+            if wasPaused { queue.resume() }
         }
     }
 
