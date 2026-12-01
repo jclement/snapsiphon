@@ -64,7 +64,7 @@ module Release
     attr_accessor :locale, :fail_on, :review_attachments, :busy, :on_request
 
     def initialize(listing)
-      @locale = "en-CA"
+      @locale = "en-US"
       @requests = []
       @versions = [{ id: "v1", number: "1.0", state: "PREPARE_FOR_SUBMISSION", release: "AFTER_APPROVAL", build: nil }]
       @builds = []
@@ -73,8 +73,8 @@ module Release
       @busy = []
       @drafts = {}
       @screenshots = {}
-      @info = { "subtitle" => "Old subtitle", "privacyPolicyUrl" => nil, "locale" => "en-CA" }
-      @text = { "description" => "Old description", "locale" => "en-CA" }
+      @info = { "subtitle" => "Old subtitle", "privacyPolicyUrl" => nil, "locale" => "en-US" }
+      @text = { "description" => "Old description", "locale" => "en-US" }
       @age = listing.age_rating.merge("lootBox" => true)
       # Left over from when the app had a purchase. Nothing may submit or change it.
       @purchases = [{ name: "Old Purchase", productId: "ca.straybits.snapsiphon.old", state: "READY_TO_SUBMIT" }]
@@ -251,7 +251,7 @@ module Release
         FileUtils.cp_r(File.join(REPOSITORY, path), File.join(@root, path))
       end
       FileUtils.rm_rf(%w[report.xml screenshots screenshots.json].map { |name| File.join(@root, "fastlane", name) })
-      FileUtils.mkdir_p(File.join(@root, "fastlane/screenshots/en-CA"))
+      FileUtils.mkdir_p(File.join(@root, "fastlane/screenshots/en-US"))
       { "6.9" => [1320, 2868], "6.3" => [1206, 2622] }.each { |name, size| png("#{name}-01-a.png", size) }
       File.write(File.join(@root, ".gitignore"), "build/\nSnapSiphon.xcodeproj/\n")
       git("config", "user.email", "test@localhost")
@@ -267,7 +267,7 @@ module Release
 
     def png(name, size, colour: 2)
       header = [*size, 8, colour, 0, 0, 0].pack("NNCCCCC")
-      File.binwrite(File.join(@root, "fastlane/screenshots/en-CA", name),
+      File.binwrite(File.join(@root, "fastlane/screenshots/en-US", name),
                     "\x89PNG\r\n\x1A\n".b + [13].pack("N") + "IHDR" + header + [0].pack("N") + name)
     end
 
@@ -432,7 +432,7 @@ module Release
 
     def upload_screenshots
       { "6.9" => "APP_IPHONE_67", "6.3" => "APP_IPHONE_61" }.each do |prefix, size|
-        files = Dir[File.join(@root, "fastlane/screenshots/en-CA/#{prefix}-*")].sort
+        files = Dir[File.join(@root, "fastlane/screenshots/en-US/#{prefix}-*")].sort
         @apple.screenshots[size] = files.map { |file| [File.basename(file), Digest::MD5.file(file).hexdigest] }
       end
     end

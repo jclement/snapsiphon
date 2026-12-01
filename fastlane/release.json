@@ -1,7 +1,7 @@
 {
   "appIdentifier": "ca.straybits.snapsiphon",
-  "locale": "en-CA",
-  "localeConfirmed": false,
+  "locale": "en-US",
+  "localeConfirmed": true,
   "manualItems": [
     "App Privacy answers are published as Data Not Collected (docs/app-store/privacy-answers.md)",
     "The age rating questionnaire and calculated rating have been checked, including \"pew pew mode\"",

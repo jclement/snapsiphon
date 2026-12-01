@@ -205,8 +205,8 @@ module Release
     end
 
     def test_refuses_the_wrong_language
-      @apple.locale = "en-US"
-      refused "the listing files are en-CA, but the app's primary language is en-US"
+      @apple.locale = "en-CA"
+      refused "the listing files are en-US, but the app's primary language is en-CA"
     end
 
     def test_refuses_to_delete_a_review_attachment
@@ -226,7 +226,7 @@ module Release
     end
 
     def test_later_versions_can_start_with_the_last_ones_review_details
-      commit("notes", "fastlane/metadata/en-CA/release_notes.txt" => "Better backups.")
+      commit("notes", "fastlane/metadata/en-US/release_notes.txt" => "Better backups.")
       @apple.versions.first[:state] = "READY_FOR_DISTRIBUTION"
       @apple.review = { "notes" => "old notes", "contactEmail" => "x" }
       assert prepare, shown
@@ -296,7 +296,7 @@ module Release
 
     # `review` is what the new version starts with.
     def prepare_new_version(review)
-      commit("notes", "fastlane/metadata/en-CA/release_notes.txt" => "Better backups.")
+      commit("notes", "fastlane/metadata/en-US/release_notes.txt" => "Better backups.")
       @apple.versions.first[:state] = "READY_FOR_DISTRIBUTION"
       @apple.review = { "notes" => "last version's notes" }
       @new_version_review = -> { review }

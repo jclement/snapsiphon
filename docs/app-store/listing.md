@@ -6,18 +6,18 @@ The limits are from Apple's [app information](https://developer.apple.com/help/a
 
 | Field | File | Limit |
 |---|---|---|
-| Subtitle | [`subtitle.txt`](../../fastlane/metadata/en-CA/subtitle.txt) | 30 characters\* |
-| Promotional text | [`promotional_text.txt`](../../fastlane/metadata/en-CA/promotional_text.txt) | 170 characters\* |
-| Keywords | [`keywords.txt`](../../fastlane/metadata/en-CA/keywords.txt) | 100 **bytes**\* |
-| Description | [`description.txt`](../../fastlane/metadata/en-CA/description.txt) | 4,000 characters\* |
-| What's New | [`release_notes.txt`](../../fastlane/metadata/en-CA/release_notes.txt) | 4,000 characters\* |
+| Subtitle | [`subtitle.txt`](../../fastlane/metadata/en-US/subtitle.txt) | 30 characters\* |
+| Promotional text | [`promotional_text.txt`](../../fastlane/metadata/en-US/promotional_text.txt) | 170 characters\* |
+| Keywords | [`keywords.txt`](../../fastlane/metadata/en-US/keywords.txt) | 100 **bytes**\* |
+| Description | [`description.txt`](../../fastlane/metadata/en-US/description.txt) | 4,000 characters\* |
+| What's New | [`release_notes.txt`](../../fastlane/metadata/en-US/release_notes.txt) | 4,000 characters\* |
 | Privacy, support and marketing URLs | `privacy_url.txt`, `support_url.txt`, `marketing_url.txt` | |
 | Copyright | [`copyright.txt`](../../fastlane/metadata/copyright.txt) (App Store Connect adds the ©) | |
 | Categories | `primary_category.txt` (Photo & Video, matching `LSApplicationCategoryType`) and `secondary_category.txt` (Utilities) | |
 | Age rating | [`age_rating.json`](../../fastlane/age_rating.json), explained in [privacy and age rating answers](privacy-answers.md) | |
 | Screenshots | [`fastlane/screenshots`](../../fastlane/screenshots), with captions in [`captions.json`](../../fastlane/captions.json) | 1 to 10 for each size\* |
 
-**Language: `en-CA`, not confirmed.** It's set once, in [`release.json`](../../fastlane/release.json). Uploads stop if it doesn't match the app's primary language. `mise run release:status` shows the real one.
+**Language: `en-US`, confirmed by `release:status` on 2026-12-01.** It's set once, in [`release.json`](../../fastlane/release.json). Uploads stop if it doesn't match the app's primary language. `mise run release:status` shows the real one.
 
 **Name:** set it only in App Store Connect. There's no `name.txt`, so uploads can't change it. The suggested name is `SnapSiphon: Photo Backup` (24 of 30 characters), but nobody has checked whether it's available. If the record already uses `SnapSiphon`, keeping that is fine.
 

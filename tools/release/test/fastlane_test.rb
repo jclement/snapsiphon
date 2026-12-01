@@ -108,14 +108,14 @@ module Release
 
     # Runs Fastlane's own loading and upload code with stand-in Apple objects.
     def test_missing_and_empty_files_never_clear_a_field
-      write("fastlane/metadata/en-CA/promotional_text.txt", "  \n")
-      FileUtils.rm(File.join(@root, "fastlane/metadata/en-CA/marketing_url.txt"))
+      write("fastlane/metadata/en-US/promotional_text.txt", "  \n")
+      FileUtils.rm(File.join(@root, "fastlane/metadata/en-US/marketing_url.txt"))
       out, worked = fastlane_ruby(<<~RUBY)
         require "fastlane"
         require "deliver"
         class Recorder
           attr_reader :locale, :sent
-          def initialize = (@locale, @sent = "en-CA", {})
+          def initialize = (@locale, @sent = "en-US", {})
           def update(attributes:) = @sent.merge!(attributes)
         end
         text, info, version = Recorder.new, Recorder.new, Recorder.new

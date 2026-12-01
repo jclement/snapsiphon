@@ -287,7 +287,7 @@ module Release
     end
 
     def test_limits_placeholders_and_missing_files
-      folder = "fastlane/metadata/en-CA"
+      folder = "fastlane/metadata/en-US"
       listing_problem "subtitle.txt is 31 characters; the limit is 30", "#{folder}/subtitle.txt", "é" * 31
       listing_problem "keywords.txt is 102 bytes; the limit is 100", "#{folder}/keywords.txt", "é" * 51
       listing_problem "description.txt is 4001 characters", "#{folder}/description.txt", "a" * 4001
@@ -296,24 +296,24 @@ module Release
       listing_problem "copyright.txt is missing or empty", "fastlane/metadata/copyright.txt", ""
       listing_problem "still has a placeholder", "#{folder}/description.txt", "Hello <NAME_HERE>"
       listing_problem "still has a placeholder", "#{folder}/description.txt", "TODO: write this"
-      listing_problem "remove en-CA/name.txt", "#{folder}/name.txt", "SnapSiphon"
+      listing_problem "remove en-US/name.txt", "#{folder}/name.txt", "SnapSiphon"
       assert_empty listing.problems
     end
 
     def test_accents_count_as_one_character
-      write("fastlane/metadata/en-CA/subtitle.txt", "é" * 30)
+      write("fastlane/metadata/en-US/subtitle.txt", "é" * 30)
       assert_empty listing.problems
     end
 
     def test_other_folders_are_refused
-      write("fastlane/metadata/en-US/description.txt", "x")
+      write("fastlane/metadata/en-CA/description.txt", "x")
       write("fastlane/metadata/review_information/notes.txt", "x")
-      assert_includes listing.problems, "unexpected folder en-US in the listing files"
+      assert_includes listing.problems, "unexpected folder en-CA in the listing files"
       assert_includes listing.problems, "unexpected folder review_information in the listing files"
     end
 
     def test_empty_files_are_never_listed_as_changes
-      write("fastlane/metadata/en-CA/promotional_text.txt", "")
+      write("fastlane/metadata/en-US/promotional_text.txt", "")
       names = listing.changes({ "promotionalText" => "keep me", "ageRating" => {} }, first_version: false).map(&:first)
       refute_includes names, "promotionalText"
       refute_includes names, "whatsNew"
@@ -328,7 +328,7 @@ module Release
   end
 
   class ScreenshotsTest < ReleaseTest
-    def screenshots = Screenshots.new(context, "en-CA")
+    def screenshots = Screenshots.new(context, "en-US")
     def problems(**options) = screenshots.problems(**options).join("\n")
 
     def test_current_screenshots_pass_and_changes_are_noticed
@@ -341,8 +341,8 @@ module Release
       File.delete(File.join(@root, "SnapSiphon/UI/New.swift"))
       assert_empty problems
 
-      File.binwrite(File.join(@root, "fastlane/screenshots/en-CA/6.9-01-a.png"),
-                    "#{File.binread(File.join(@root, 'fastlane/screenshots/en-CA/6.9-01-a.png'))}x")
+      File.binwrite(File.join(@root, "fastlane/screenshots/en-US/6.9-01-a.png"),
+                    "#{File.binread(File.join(@root, 'fastlane/screenshots/en-US/6.9-01-a.png'))}x")
       assert_includes problems, "don't match fastlane/screenshots.json"
     end
 
@@ -356,10 +356,10 @@ module Release
       png("6.9-02-b.png", [1206, 2622])
       png("6.3-02-b.png", [1206, 2622], colour: 6)
       (3..11).each { |number| png("6.3-#{number}.png", [1206, 2622]) }
-      write("fastlane/screenshots/en-CA/6.9-03.png", "not an image")
+      write("fastlane/screenshots/en-US/6.9-03.png", "not an image")
       ["6.9-02-b.png is 1206 × 2622, which doesn't match its name", "6.3-02-b.png has transparency",
        "there are 11 6.3-inch screenshots", "6.9-03.png isn't a PNG"].each { |text| assert_includes problems, text }
-      FileUtils.rm(Dir[File.join(@root, "fastlane/screenshots/en-CA/6.3*")])
+      FileUtils.rm(Dir[File.join(@root, "fastlane/screenshots/en-US/6.3*")])
       assert_includes problems, "there are 0 6.3-inch screenshots"
     end
 
@@ -378,17 +378,18 @@ module Release
 
     def test_shows_every_problem_at_once
       write("notes.txt", "AGE-SECRET-KEY-1#{'Q' * 58}")
-      write("fastlane/metadata/en-CA/subtitle.txt", "a" * 31)
+      write("fastlane/metadata/en-US/subtitle.txt", "a" * 31)
       write("fastlane/age_rating.json", '{"contests": "SOMETIMES"}')
       write("project.yml", 'TARGETED_DEVICE_FAMILY: "1,2"')
       write("fastlane/review-notes.txt", "nothing")
+      write("fastlane/release.json", JSON.generate(listing.config.merge("localeConfirmed" => false)))
       refused = checks(status: 404)
       refute refused.passed?
       refused.show
       ["working tree is dirty", "subtitle.txt is 31 characters", "contests has an unknown value", "doesn't limit the app to iPhone",
        "looks like an age secret key",
        "privacy returned 404", "screenshots.json is missing", "doesn't use <BUCKET>",
-       "en-CA hasn't been confirmed"].each { |text| assert_shown text }
+       "en-US hasn't been confirmed"].each { |text| assert_shown text }
       assert_raises(Error) { refused.require! }
     end
 

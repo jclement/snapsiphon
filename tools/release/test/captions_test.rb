@@ -10,12 +10,12 @@ module Release
       ENV["PATH"] = @saved_env["PATH"]
       write("tools/screenshots/compose.swift", File.read(File.join(REPOSITORY, "tools/screenshots/compose.swift")))
       write("fastlane/captions.json", JSON.generate([captions.first]))
-      FileUtils.rm(Dir[File.join(@root, "fastlane/screenshots/en-CA/*")])
+      FileUtils.rm(Dir[File.join(@root, "fastlane/screenshots/en-US/*")])
       @file = captions.first["file"]
       # The finished images are the right size to stand in for raw screens.
       %w[6.9 6.3].each do |size|
         FileUtils.mkdir_p(File.join(@root, "build/store-raw", size))
-        FileUtils.cp(File.join(REPOSITORY, "fastlane/screenshots/en-CA/#{size}-#{@file}.png"),
+        FileUtils.cp(File.join(REPOSITORY, "fastlane/screenshots/en-US/#{size}-#{@file}.png"),
                      File.join(@root, "build/store-raw", size, "#{@file}.png"))
       end
     end
@@ -30,7 +30,7 @@ module Release
     def test_makes_images_and_stops_without_changes_if_a_caption_does_not_fit
       out, worked = compose("store")
       assert worked, out
-      finished = Dir[File.join(@root, "fastlane/screenshots/en-CA/*.png")]
+      finished = Dir[File.join(@root, "fastlane/screenshots/en-US/*.png")]
       assert_equal 2, finished.size
       assert(finished.none? { |file| Screenshots.png_info(file)[:alpha] })
       before = finished.to_h { |file| [file, Digest::MD5.file(file).hexdigest] }
@@ -55,7 +55,7 @@ module Release
     def test_captions_avoid_claims_the_app_cannot_keep
       text = captions.map { |shot| [shot["title"], shot["detail"], shot["alt"]] }.flatten.join(" ")
       refute_match(/guarantee|always|automatic|background|verif|prove|restore (?:on|to) (?:your |the )?(?:iphone|phone)/i, text)
-      names = Dir[File.join(REPOSITORY, "fastlane/screenshots/en-CA/*.png")].map { |file| File.basename(file, ".png") }
+      names = Dir[File.join(REPOSITORY, "fastlane/screenshots/en-US/*.png")].map { |file| File.basename(file, ".png") }
       assert_equal(%w[6.3 6.9].product(captions.map { |shot| shot["file"] }).map { |parts| parts.join("-") }.sort, names.sort)
     end
   end

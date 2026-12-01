@@ -95,9 +95,9 @@ module Release
     end
 
     def test_refuses_the_wrong_language_or_a_version_in_review
-      @apple.locale = "en-US"
-      refused "primary language is en-US"
       @apple.locale = "en-CA"
+      refused "primary language is en-CA"
+      @apple.locale = "en-US"
       @apple.versions.first[:state] = "IN_REVIEW"
       refused "no version to submit"
     end
@@ -192,7 +192,7 @@ module Release
     def test_shows_everything_and_changes_nothing
       @apple.builds << { id: "b1", version: "0.2.6", number: "202609010000", state: "VALID", encryption: nil }
       assert run_command(Status, tty: false), shown
-      ["SnapSiphon", "en-CA (matches", "1.0  PREPARE_FOR_SUBMISSION", "0.2.6 (202609010000)  VALID",
+      ["SnapSiphon", "en-US (matches", "1.0  PREPARE_FOR_SUBMISSION", "0.2.6 (202609010000)  VALID",
        "encryption question not answered", "no command changes, submits or deletes these",
        "Old Purchase  ca.straybits.snapsiphon.old  READY_TO_SUBMIT"].each { |text| assert_shown text }
       assert_empty @apple.changes
@@ -202,10 +202,10 @@ module Release
     end
 
     def test_points_out_the_wrong_language_and_shows_when_there_are_no_purchases
-      @apple.locale = "en-US"
+      @apple.locale = "en-CA"
       @apple.purchases.clear
       assert run_command(Status), shown
-      assert_shown "en-US (DOES NOT MATCH"
+      assert_shown "en-CA (DOES NOT MATCH"
       assert_shown "Purchases: none"
     end
   end

@@ -155,7 +155,7 @@ GUARDS = [
             "to include \"release:store needs a person at a terminal\""),
   Guard.new("check the language", "app_store", "return if primary_locale == @listing.locale", "return",
             "store", "wrong_language",
-            "should have been refused: the listing files are en-CA"),
+            "should have been refused: the listing files are en-US"),
   Guard.new("notice listing edits", "listing_upload", "unless same?(plan, now)", "if false", "store", "listing_changes_after",
             "should have stopped instead of replacing the listing edit"),
   Guard.new("notice review detail edits", "commands", "unless expected.include?(fingerprint(store, version))",

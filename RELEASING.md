@@ -22,7 +22,7 @@
    - `path_style` is `on` or `off`. The other storage values are in [review storage](docs/app-store/review-bucket.md).
    - `available_until` is the storage teardown date, such as `2027-01-31`. It must be at least 14 days away.
    - The folder names must be random, all different, and at least 16 characters. Run `openssl rand -hex 12` three times to make them. **Use new ones for each submission.** Don't use numbered or otherwise guessable names.
-4. Run `mise run release:status`. It changes nothing. Check the app name and primary language. If the language is `en-CA`, set `localeConfirmed` to `true` in `fastlane/release.json` and commit it. If not, see [Wrong language](#when-something-fails).
+4. Run `mise run release:status`. It changes nothing. Check the app name and primary language. If the language matches `locale` in `fastlane/release.json`, make sure `localeConfirmed` is `true` there, and commit it if you change it. If not, see [Wrong language](#when-something-fails).
 5. Tell `release:scan` which server names must stay private. They can't be listed in this public repository, so put them in a file inside `.git`. It can't be committed, and all of this clone's worktrees share it. Run this, then add the names in the editor and save:
 
    ```sh
@@ -91,7 +91,7 @@ Before anything is sent, `release:submit` asks you to confirm each item in `fast
 | Apple rejected the build | If it isn't tagged, it won't be reused | Read Apple's email, fix the problem and run the command again for a new build. If the version is already tagged, use a newer one |
 | The push failed | The build is uploaded and tagged on this Mac. Origin has neither the new commits nor the tag | Fix the problem and run the same command. If `main` on origin has moved on, don't force the push. Ask for help with the tag |
 | "changed after the summary was shown" or "changed … after you confirmed" | Someone edited App Store Connect or git after the summary, or added, changed or cleared the review details | Check the edits, then run it again to see a new summary. Earlier steps, such as the build upload, may already be done |
-| Wrong language | Nothing was uploaded | Set `locale` in `fastlane/release.json`. Rename `fastlane/metadata/en-CA` to match, then run `mise run screenshots` |
+| Wrong language | Nothing was uploaded | Set `locale` in `fastlane/release.json`. Rename the language folders in `fastlane/metadata` and `fastlane/screenshots` to match. The images don't need retaking |
 | The review details have an attachment | Nothing was uploaded. Fastlane would delete the attachment | Download it and remove it there. Run the command, then add it back |
 | A 1Password item can't be read or isn't valid | Nothing was uploaded | Fix the item it names. Errors name fields but never show their values |
 | `release:submit` lists problems | Nothing was sent | Fix each one. A step marked "run release:store" means exactly that |
