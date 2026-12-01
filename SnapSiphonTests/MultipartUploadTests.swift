@@ -616,6 +616,448 @@ final class MultipartUploadTests: XCTestCase {
         XCTAssertTrue(FakeBucket.with { $0.accepted }.isEmpty)
     }
 
+    // MARK: Storage that won't start a multipart upload
+
+    private let denied = (status: 403, body: "<Error><Code>AccessDenied</Code></Error>")
+
+    private final class SpyLedger: MultipartLedger, @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        var recordedCount: Int { lock.withLock { count } }
+        func recordUpload(_ upload: MultipartRecord) throws { lock.withLock { count += 1 } }
+        func recordedUploads(destination: String, key: String?) -> [MultipartRecord] { [] }
+        func forgetUpload(_ upload: MultipartRecord) {}
+        func noteAbortRefused(_ upload: MultipartRecord) {}
+    }
+
+    /// A gateway or policy can allow PUT but not POST, and its reply might not
+    /// come from S3 at all.
+    func testRefusedStartFallsBackToASinglePut() async throws {
+        for (status, body) in [
+            denied,
+            (403, ""),
+            (403, "<html><body><h1>403 Forbidden</h1><br></body></html>"),
+            (403, "{\"message\":\"Forbidden\"}"),
+            (403, "<Error><Code>SignatureDoesNotMatch</Code></Error>"),
+            (403, "<Error><Code>AccessDenied</Code><Detail><Code>QuotaExceeded</Code></Detail></Error>"),
+            (404, ""),
+            (404, "<html></html>"),
+        ] {
+            FakeBucket.reset()
+            FakeBucket.with { $0.initiateFailure = (status, body) }
+            let ledger = SpyLedger()
+            let stored = try await store(FakeBucket.client(limits: limits, ledger: ledger))
+            XCTAssertEqual(stored.uuid, primary)
+            XCTAssertFalse(stored.alreadyPresent)
+            try assertStored(stored)
+            XCTAssertEqual(FakeBucket.with { $0.initiateRequests }, 1, "\(status) \(body)")
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 1, "\(status) \(body)")
+            XCTAssertEqual(FakeBucket.with { $0.partAttempts }, [])
+            XCTAssertEqual(ledger.recordedCount, 0)
+        }
+    }
+
+    /// The refusal isn't remembered, so fixing the server is enough.
+    func testRefusedStartIsNotRemembered() async throws {
+        let client = FakeBucket.client(limits: limits)
+        func upload(_ key: String) async throws {
+            try await client.uploadObject(fileURL: video, key: key, contentType: "application/age",
+                                          contentMD5: "")
+        }
+        FakeBucket.with { $0.initiateFailure = denied }
+        try await upload("p/first")
+        FakeBucket.with { $0.initiateFailure = nil }
+        try await upload("p/second")
+        XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 1)
+        XCTAssertEqual(FakeBucket.with { $0.completes }, 1)
+    }
+
+    /// The PUT's error is the one to report, and with nothing at the key it
+    /// mustn't send the file to other names.
+    func testBothRefusedWithNothingStoredReportsThePutsError() async throws {
+        for start in [denied, (404, "")] {
+            for status in [403, 413] {
+                FakeBucket.reset()
+                FakeBucket.with { $0.initiateFailure = start; $0.putFailure = (status, "from the PUT") }
+                do {
+                    _ = try await store(withIdentity: true)
+                    XCTFail("Both were refused")
+                } catch S3Error.http(let code, let body) {
+                    XCTAssertEqual(code, status)
+                    XCTAssertEqual(body, "from the PUT")
+                }
+                XCTAssertEqual(FakeBucket.with { $0.initiateRequests }, 1)
+                XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 1)
+                XCTAssertTrue(FakeBucket.with { $0.objects }.isEmpty)
+            }
+        }
+    }
+
+    /// The first PUT was stored but its response was lost, so the retry is
+    /// refused. No private key: the bytes are still recognisably ours.
+    func testOurBytesAfterARefusedStartAreSuccess() async throws {
+        FakeBucket.with { $0.initiateFailure = denied; $0.loseResponses = 1 }
+        let stored = try await store()
+        XCTAssertEqual(stored.uuid, primary)
+        XCTAssertFalse(stored.alreadyPresent)
+        XCTAssertEqual(FakeBucket.with { $0.accepted }, [path(primary)])
+        XCTAssertEqual(FakeBucket.with { $0.refused }, [path(primary)])
+        try assertStored(stored)
+    }
+
+    /// How the PUT can fail when the key is taken. Only the first says so. A
+    /// proxy can refuse the size or drop the connection before storage sees
+    /// the request, and then only the refused start shows the key is taken.
+    private let failuresOnATakenKey: [(String, (inout FakeBucket.State) -> Void)] = [
+        ("refused", { _ in }),
+        ("too large", { $0.putFailure = (413, "") }),
+        ("dropped", { $0.holdPuts = 99 }),
+    ]
+
+    func testSamePhotoAtTheKeyIsProvenAfterBothFail() async throws {
+        let existing = try Age.encrypt(content, to: [identity.recipient])
+        for (name, fail) in failuresOnATakenKey {
+            FakeBucket.reset()
+            FakeBucket.with {
+                $0.refusalCode = "AccessDenied"
+                $0.occupyOnInitiate = existing
+                fail(&$0)
+            }
+            let stored = try await store(withIdentity: true)
+            XCTAssertEqual(stored.uuid, primary, name)
+            XCTAssertTrue(stored.alreadyPresent, name)
+            XCTAssertEqual(stored.ciphertextHash, Repo.sha256Hex(existing), name)
+            XCTAssertGreaterThan(FakeBucket.with { $0.plainPuts }, 0, name)
+            XCTAssertEqual(FakeBucket.with { $0.objects }, [path(primary): existing], name)
+        }
+    }
+
+    func testJunkAtTheKeySendsTheUploadToAnotherNameAfterBothFail() async throws {
+        let junk = Data("junk".utf8)
+        for (name, fail) in failuresOnATakenKey {
+            FakeBucket.reset()
+            FakeBucket.with {
+                $0.refusalCode = "AccessDenied"
+                $0.objects[path(primary)] = junk
+                fail(&$0)
+            }
+            let stored = try await store(withIdentity: true, flagged: true)
+            XCTAssertEqual(stored.replacedUUID, primary, name)
+            XCTAssertGreaterThan(FakeBucket.with { $0.plainPuts }, 0, name)
+            XCTAssertEqual(FakeBucket.with { $0.initiated }, 1, "The other name can use multipart")
+            XCTAssertEqual(FakeBucket.with { $0.objects[path(primary)] }, junk, name)
+            try assertStored(stored)
+        }
+    }
+
+    /// The gateway refuses every start, so the other name needs a PUT too.
+    func testJunkAtTheKeyWhereOnlyPutWorks() async throws {
+        let junk = Data("junk".utf8)
+        FakeBucket.with { $0.initiateFailure = denied; $0.objects[path(primary)] = junk }
+        let stored = try await store(withIdentity: true, flagged: true)
+        XCTAssertEqual(stored.replacedUUID, primary)
+        XCTAssertEqual(FakeBucket.with { $0.refused }, [path(primary)])
+        XCTAssertEqual(FakeBucket.with { $0.accepted }, [path(stored.uuid)])
+        XCTAssertEqual(FakeBucket.with { $0.objects[path(primary)] }, junk)
+        try assertStored(stored)
+    }
+
+    /// A 404 has never meant that the key is taken, so it doesn't here either.
+    func testUnroutedStartDoesNotMeanTheKeyIsTaken() async throws {
+        let junk = Data("junk".utf8)
+        FakeBucket.with {
+            $0.initiateFailure = (404, "")
+            $0.putFailure = (413, "")
+            $0.objects[path(primary)] = junk
+        }
+        await assertFails(status: 413) { _ = try await store(withIdentity: true, flagged: true) }
+        XCTAssertEqual(FakeBucket.with { $0.initiateRequests }, 1)
+    }
+
+    /// These would stop the PUT too, so the file isn't sent.
+    func testNoPutWhenTheRefusalWouldStopItToo() async throws {
+        var cases = [(404, "NoSuchBucket")]
+        for code in ["ObjectImmutable", "QuotaExceeded", "InvalidAccessKeyId", "ExpiredToken",
+                     "InvalidToken", "RequestTimeTooSkewed", "AccountProblem", "AllAccessDisabled"] {
+            cases.append((403, code))
+        }
+        for (status, code) in cases {
+            for body in replies("Error", "Code", code) {
+                FakeBucket.reset()
+                FakeBucket.with { $0.initiateFailure = (status, body) }
+                do {
+                    _ = try await store()
+                    XCTFail("Refused: \(body)")
+                } catch S3Error.http(let reported, let reportedBody) {
+                    XCTAssertEqual(reported, status)
+                    XCTAssertEqual(reportedBody, body)
+                }
+                XCTAssertEqual(FakeBucket.with { $0.initiateRequests }, 1, body)
+                XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0, body)
+            }
+        }
+    }
+
+    func testRefusedStartOverTheSinglePutLimitIsReportedUnchanged() async throws {
+        for (status, body) in [denied, (404, "not routed")] {
+            for (limit, fits) in [(Int64(1_999), false), (2_000, true)] {
+                FakeBucket.reset()
+                FakeBucket.with { $0.initiateFailure = (status, body) }
+                let limits = UploadLimits(multipartThreshold: 1_000, partSize: 500,
+                                          maximumSinglePut: limit)
+                do {
+                    try await uploadRaw(limits: limits)
+                    XCTAssertTrue(fits, "Over the limit")
+                } catch S3Error.http(let reported, let reportedBody) {
+                    XCTAssertFalse(fits)
+                    XCTAssertEqual(reported, status)
+                    XCTAssertEqual(reportedBody, body)
+                }
+                XCTAssertEqual(FakeBucket.with { $0.plainPuts }, fits ? 1 : 0)
+            }
+        }
+    }
+
+    /// Runs a task's steps one at a time, and can hold back the next one.
+    @available(iOS 18.0, *)
+    private final class PausableExecutor: TaskExecutor, @unchecked Sendable {
+        private let queue = DispatchQueue(label: "pausable")
+        private let lock = NSLock()
+        private var isPaused = false
+        private var held = 0
+        var heldCount: Int { lock.withLock { held } }
+
+        func enqueue(_ job: consuming ExecutorJob) {
+            let job = UnownedJob(job)
+            lock.withLock { if isPaused { held += 1 } }
+            queue.async { job.runSynchronously(on: self.asUnownedTaskExecutor()) }
+        }
+
+        func pause() {
+            queue.suspend()
+            lock.withLock { isPaused = true }
+        }
+
+        func resume() {
+            lock.withLock { isPaused = false }
+            queue.resume()
+        }
+    }
+
+    /// Pauses the upload once it has the refusal but hasn't acted on it.
+    func testCancellingBetweenTheRefusalAndThePutSendsNothing() async throws {
+        guard #available(iOS 18.0, *) else { throw XCTSkip("Needs task executors") }
+        let executor = PausableExecutor()
+        FakeBucket.with {
+            $0.initiateFailure = denied
+            $0.beforeInitiateReply = { executor.pause() }
+        }
+        let upload = Task(executorPreference: executor) { try await self.uploadRaw() }
+        try await waitUntil("refusal") { executor.heldCount > 0 }
+        upload.cancel()
+        executor.resume()
+        do {
+            try await upload.value
+            XCTFail("The upload was cancelled")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0)
+    }
+
+    func testCancellingTheFallbackPutIsQuick() async throws {
+        let putFinished = expectation(description: "The bucket finished with the PUT")
+        FakeBucket.with {
+            $0.initiateFailure = denied
+            $0.beforePut = { _ in Thread.sleep(forTimeInterval: 0.3) }
+            $0.afterPut = { _ in putFinished.fulfill() }
+        }
+        let upload = Task { try await self.store(withIdentity: true) }
+        try await waitUntil("PUT") { FakeBucket.with { $0.plainPuts } == 1 }
+        upload.cancel()
+        do {
+            _ = try await upload.value
+            XCTFail("The upload was cancelled")
+        } catch {
+            XCTAssertTrue(error is CancellationError || (error as? URLError)?.code == .cancelled, "\(error)")
+        }
+        XCTAssertEqual(FakeBucket.with { $0.heads }, 1, "It doesn't stop to look at the key")
+        // Otherwise it could reach the bucket during the next test.
+        await fulfillment(of: [putFinished], timeout: 5)
+        try assertOnlyTheSourceFileRemains()
+    }
+
+    func testFallbackPutIsRetriedAndItsProgressNeverGoesBackwards() async throws {
+        FakeBucket.with {
+            $0.initiateFailure = denied
+            $0.allowOverwrite = true
+            $0.loseResponses = 1
+            $0.putProgress = [[500, 1_000], [200, 800, 1_500, 2_000]]
+        }
+        let progress = Recorder()
+        try await uploadRaw(progress: progress.add)
+        XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 2)
+        XCTAssertEqual(FakeBucket.with { $0.initiateRequests }, 1)
+        XCTAssertEqual(progress.values, [0.25, 0.5, 0.75, 1])
+    }
+
+    func testFallbackPutKeepsTheSpeedLimit() async throws {
+        let big = Data(repeating: 7, count: 400_000)
+        try big.write(to: video)
+        FakeBucket.with { $0.initiateFailure = denied }
+        let start = Date()
+        try await uploadRaw(bytesPerSecond: 200_000)
+        XCTAssertGreaterThan(Date().timeIntervalSince(start), 0.5)
+        XCTAssertEqual(FakeBucket.with { $0.objects["/photos/p/raw"] }, big)
+    }
+
+    /// Storage may have started an upload before it failed to say so, even if
+    /// a retry is then refused.
+    func testNoFallbackAfterAnUnclearStart() async throws {
+        let faults: [FakeBucket.InitiateFault] = [.drop(.timedOut), .drop(.networkConnectionLost), .fail(503)]
+        for fault in faults {
+            FakeBucket.reset()
+            FakeBucket.with { $0.initiateFaults = [fault, fault, fault] }
+            do {
+                _ = try await store()
+                XCTFail("Couldn't be started: \(fault)")
+            } catch {
+                XCTAssertTrue(S3Client.isTransient(error), "\(error)")
+            }
+            XCTAssertEqual(FakeBucket.with { $0.initiateRequests }, 3)
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0, "\(fault)")
+
+            FakeBucket.reset()
+            FakeBucket.with { $0.initiateFaults = [fault]; $0.initiateFailure = denied }
+            await assertFails(status: 403) { _ = try await store() }
+            XCTAssertEqual(FakeBucket.with { $0.initiateRequests }, 2)
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0, "\(fault), then refused")
+        }
+    }
+
+    func testNoFallbackOnceAnUploadHasStarted() async throws {
+        for status in [403, 404] {
+            FakeBucket.reset()
+            FakeBucket.with { $0.failingParts = [2: 99]; $0.failingPartStatus = status }
+            await assertFails(status: status) { _ = try await store() }
+            XCTAssertEqual(FakeBucket.with { $0.partAttempts }, [1, 2])
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0)
+            try await waitForAbort()
+
+            FakeBucket.reset()
+            FakeBucket.with { $0.completeFaults = [.fail(status)] }
+            await assertFails(status: status) { _ = try await store() }
+            XCTAssertEqual(FakeBucket.with { $0.completes }, 1)
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0)
+            try await waitForAbort()
+        }
+    }
+
+    // MARK: Namespaces in replies
+
+    private let s3Namespace = "http://s3.amazonaws.com/doc/2006-03-01/"
+
+    /// The same reply with no namespace, a default one, and a prefix.
+    private func replies(_ root: String, _ child: String, _ value: String) -> [String] {
+        ["<\(root)><\(child)>\(value)</\(child)></\(root)>",
+         "<\(root) xmlns=\"\(s3Namespace)\"><\(child)>\(value)</\(child)></\(root)>",
+         "<s3:\(root) xmlns:s3=\"\(s3Namespace)\"><s3:\(child)>\(value)</s3:\(child)></s3:\(root)>"]
+    }
+
+    func testUploadsWorkWithAnyNamespaceStyle() async throws {
+        for style in 0..<3 {
+            FakeBucket.reset()
+            let complete = replies("CompleteMultipartUploadResult", "Key", "k")[style]
+            FakeBucket.with {
+                $0.initiateReply = { self.replies("InitiateMultipartUploadResult", "UploadId", $0)[style] }
+                $0.completeReply = complete
+            }
+            try await uploadRaw()
+            XCTAssertEqual(FakeBucket.with { $0.completes }, 1, complete)
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0)
+            XCTAssertEqual(FakeBucket.with { $0.objects["/photos/p/raw"] }, content)
+        }
+    }
+
+    func testErrorInsideA200FailsWithAnyNamespaceStyle() async throws {
+        for body in replies("Error", "Code", "AccessDenied") {
+            FakeBucket.reset()
+            FakeBucket.with { $0.completeFaults = [.respondOK(body)] }
+            do {
+                try await uploadRaw()
+                XCTFail("Nothing was stored: \(body)")
+            } catch let error as UnconfirmedUpload {
+                guard case S3Error.http(403, body) = error.cause else {
+                    XCTFail("\(error.cause)")
+                    continue
+                }
+            }
+            XCTAssertEqual(FakeBucket.with { $0.plainPuts }, 0)
+        }
+    }
+
+    func testOnlyTheRootCanSayAnUploadCompleted() async throws {
+        let result = "CompleteMultipartUploadResult"
+        for body in ["<Other><\(result)/></Other>",
+                     "<s3:Other xmlns:s3=\"\(s3Namespace)\"><s3:\(result)/></s3:Other>"] {
+            FakeBucket.reset()
+            FakeBucket.with { $0.completeFaults = [.respondOK(body)] }
+            do {
+                try await uploadRaw()
+                XCTFail("Not a result: \(body)")
+            } catch let error as UnconfirmedUpload {
+                guard case S3Error.malformedResponse = error.cause else {
+                    XCTFail("\(error.cause)")
+                    continue
+                }
+            }
+        }
+    }
+
+    /// Neither a nested element nor another namespace's can replace the ID,
+    /// wherever it comes. The server refuses parts for any other ID.
+    func testOnlyTheRootsOwnUploadIDIsUsed() async throws {
+        let root = "InitiateMultipartUploadResult"
+        let other = "<x:UploadId>foreign</x:UploadId>"
+        for prefix in ["", "s3:"] {
+            let declaration = prefix.isEmpty ? "xmlns" : "xmlns:s3"
+            let nested = "<\(prefix)Owner><\(prefix)UploadId>nested</\(prefix)UploadId></\(prefix)Owner>"
+            for decoy in [nested, other] {
+                FakeBucket.reset()
+                FakeBucket.with {
+                    $0.initiateReply = { id in
+                        "<\(prefix)\(root) \(declaration)=\"\(self.s3Namespace)\" xmlns:x=\"urn:x\">\(decoy)"
+                            + "<\(prefix)UploadId>\(id)</\(prefix)UploadId>\(decoy)</\(prefix)\(root)>"
+                    }
+                }
+                try await uploadRaw()
+                XCTAssertEqual(FakeBucket.with { $0.objects["/photos/p/raw"] }, content)
+            }
+        }
+    }
+
+    /// An undeclared prefix has no namespace, and neither does this root.
+    func testUndeclaredPrefixIsNotTheRootsOwn() async throws {
+        FakeBucket.with {
+            $0.initiateReply = {
+                "<Result><UploadId>\($0)</UploadId><x:UploadId>foreign</x:UploadId></Result>"
+            }
+        }
+        try await uploadRaw()
+        XCTAssertEqual(FakeBucket.with { $0.objects["/photos/p/raw"] }, content)
+    }
+
+    /// A prefix on the root alone already worked.
+    func testUnprefixedUploadIDUnderAPrefixedRoot() async throws {
+        FakeBucket.with {
+            $0.initiateReply = {
+                "<s3:Result xmlns:s3=\"\(self.s3Namespace)\"><UploadId>\($0)</UploadId></s3:Result>"
+            }
+        }
+        try await uploadRaw()
+        XCTAssertEqual(FakeBucket.with { $0.objects["/photos/p/raw"] }, content)
+    }
+
     // MARK: Running out of space
 
     func testFullDiskIsRecognised() {

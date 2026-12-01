@@ -38,6 +38,16 @@ struct UnconfirmedUpload: Error, LocalizedError {
     var errorDescription: String? { cause.localizedDescription }
 }
 
+/// Storage answered 403 to starting a multipart upload, then the single PUT
+/// failed too. `cause` is the PUT's error, and is the one to report. The 403
+/// could still mean the key is taken, even if `cause` couldn't (a proxy's size
+/// limit, for example), so the caller must look at the key.
+struct RefusedUpload: Error, LocalizedError {
+    let cause: Error
+
+    var errorDescription: String? { cause.localizedDescription }
+}
+
 /// Whole-file progress that never goes backwards, though a retried part (or a
 /// retried whole-file PUT) starts again from zero. Steps are coalesced to keep
 /// the main actor free, but capped in bytes so a huge file still moves
@@ -78,8 +88,9 @@ extension S3Client {
 
     /// Upload a file of any supported size, retrying transient failures:
     /// multipart above the threshold, otherwise (or where the provider has no
-    /// multipart) a single PUT. Throws `UnconfirmedUpload` when a multipart
-    /// upload may have been stored despite the error.
+    /// multipart, or won't start one) a single PUT. Throws `UnconfirmedUpload`
+    /// when a multipart upload may have been stored despite the error, and
+    /// `RefusedUpload` when both ways were tried and the key may be taken.
     func uploadObject(fileURL: URL, key: String, contentType: String, contentMD5: String,
                       bytesPerSecond: Double = 0,
                       onRetry: ((Int, Error) -> Void)? = nil,
@@ -89,6 +100,7 @@ extension S3Client {
             throw S3Error.objectTooLarge(size, limit: limits.maximumObject)
         }
         let tracker = UploadProgress(total: size, report: progress)
+        var startRefusal: Error?
 
         if size > limits.multipartThreshold {
             do {
@@ -100,12 +112,21 @@ extension S3Client {
                 guard size <= limits.maximumSinglePut else {
                     throw S3Error.multipartUnsupported(size, limit: limits.maximumSinglePut)
                 }
+            } catch let error as StartRefused {
+                guard size <= limits.maximumSinglePut else { throw error.refusal }
+                try Task.checkCancellation()
+                startRefusal = error.refusal
             }
         }
-        try await Self.withRetries(onRetry: onRetry) {
-            try await putObject(fileURL: fileURL, key: key, contentType: contentType,
-                                contentMD5: contentMD5, bytesPerSecond: bytesPerSecond,
-                                progress: { tracker.sent(Int64($0 * Double(size))) })
+        do {
+            try await Self.withRetries(onRetry: onRetry) {
+                try await putObject(fileURL: fileURL, key: key, contentType: contentType,
+                                    contentMD5: contentMD5, bytesPerSecond: bytesPerSecond,
+                                    progress: { tracker.sent(Int64($0 * Double(size))) })
+            }
+        } catch {
+            guard let startRefusal, Self.mayMeanOccupied(startRefusal) else { throw error }
+            throw RefusedUpload(cause: error)
         }
     }
 
@@ -182,6 +203,12 @@ extension S3Client {
 
     private struct MultipartUnsupported: Error {}
 
+    /// Storage refused to start the upload, but might accept a single PUT.
+    /// Only thrown when there's no upload ID and every reply was clear.
+    private struct StartRefused: Error {
+        let refusal: Error
+    }
+
     private struct CompletedPart {
         let number: Int
         /// Exactly as the server sent it, quotes included.
@@ -192,8 +219,17 @@ extension S3Client {
                                bytesPerSecond: Double,
                                onRetry: ((Int, Error) -> Void)?,
                                progress: UploadProgress) async throws {
-        let uploadID = try await Self.withRetries(onRetry: onRetry) {
-            try await initiateUpload(key: key, contentType: contentType)
+        var hadUnclearResult = false
+        let uploadID: String
+        do {
+            uploadID = try await Self.withRetries(onRetry: { attempt, error in
+                hadUnclearResult = true
+                onRetry?(attempt, error)
+            }) {
+                try await initiateUpload(key: key, contentType: contentType)
+            }
+        } catch let error as StartRefused where hadUnclearResult {
+            throw error.refusal
         }
         let upload = MultipartRecord(destination: config.destinationID, key: key, uploadID: uploadID)
         // Marked active before it's recorded, so cleanup can't see it first.
@@ -252,6 +288,8 @@ extension S3Client {
             try Self.validate(response: response, data: data)
         } catch S3Error.http(let code, let body) where Self.rejectsMultipart(code: code, body: body) {
             throw MultipartUnsupported()
+        } catch let error as S3Error where Self.mayAllowSinglePut(error) {
+            throw StartRefused(refusal: error)
         }
         guard let reply = XMLReply(data), let id = reply["UploadId"], !id.isEmpty else {
             throw S3Error.malformedResponse("starting a multipart upload returned no UploadId")
@@ -335,6 +373,24 @@ extension S3Client {
         code == 501 || code == 405 || (code == 400 && body.contains("NotImplemented"))
     }
 
+    /// Whether a single PUT might work after storage refused to start a
+    /// multipart upload. Some gateways and policies allow PUT but not POST.
+    /// They answer 403, or 404 if they don't route POST. Their replies vary
+    /// and may not be XML, so this only rules out errors that would stop a PUT
+    /// too. SignatureDoesNotMatch isn't one, as a proxy that rewrites
+    /// "?uploads=" causes it without affecting a PUT.
+    private static func mayAllowSinglePut(_ error: S3Error) -> Bool {
+        guard case .http(let code, let body) = error, code == 403 || code == 404 else { return false }
+        guard let reply = XMLReply(Data(body.utf8)), reply.root == "Error" else { return true }
+        return !errorsThatAlsoStopAPut.contains(reply["Code"] ?? "")
+    }
+
+    private static let errorsThatAlsoStopAPut: Set<String> = [
+        "ObjectImmutable", "QuotaExceeded", "NoSuchBucket",
+        "InvalidAccessKeyId", "ExpiredToken", "InvalidToken", "RequestTimeTooSkewed",
+        "AccountProblem", "AllAccessDisabled",
+    ]
+
     /// The status an error inside a 200 response should have had. S3 says to
     /// treat an unrecognised one as a server error, which is retried.
     private static func status(forErrorCode code: String) -> Int {
@@ -385,9 +441,14 @@ struct FileSlice {
     }
 }
 
-/// The root element of a small XML reply, and the text of its children.
+/// The root element of a small XML reply, and the text of its direct children.
+/// Names are the same with or without a namespace prefix, but a prefixed child
+/// only counts if it's in the root's namespace. Otherwise an extension's
+/// <x:UploadId> could replace the real one.
 private final class XMLReply: NSObject, XMLParserDelegate {
     private(set) var root = ""
+    private var rootNamespace = ""
+    private var depth = 0
     private var values: [String: String] = [:]
     private var text = ""
 
@@ -397,6 +458,7 @@ private final class XMLReply: NSObject, XMLParserDelegate {
         // S3 may pad a slow reply with whitespace to keep the connection
         // open, which isn't allowed before an XML declaration.
         let parser = XMLParser(data: Data(data.drop { [0x20, 0x09, 0x0A, 0x0D].contains($0) }))
+        parser.shouldProcessNamespaces = true
         parser.delegate = self
         guard parser.parse() else { return nil }
     }
@@ -405,7 +467,11 @@ private final class XMLReply: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didStartElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String] = [:]) {
-        if root.isEmpty { root = elementName }
+        if depth == 0 {
+            root = elementName
+            rootNamespace = namespaceURI ?? ""
+        }
+        depth += 1
         text = ""
     }
 
@@ -413,7 +479,14 @@ private final class XMLReply: NSObject, XMLParserDelegate {
 
     func parser(_ parser: XMLParser, didEndElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?) {
-        values[elementName] = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isPrefixed = qName?.contains(":") ?? false
+        // An undeclared prefix has no namespace, so it must not match a root
+        // that has none either.
+        let isRootsOwn = !rootNamespace.isEmpty && namespaceURI == rootNamespace
+        if depth == 2, !isPrefixed || isRootsOwn {
+            values[elementName] = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        depth -= 1
         text = ""
     }
 }

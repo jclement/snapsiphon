@@ -188,8 +188,9 @@ struct BlobStore {
                             uploadedHash: String,
                             onRetry: ((Int, Swift.Error) -> Void)?) async throws -> ProvenBlob? {
         let unconfirmed = failure as? UnconfirmedUpload
-        let cause = unconfirmed?.cause ?? failure
-        let refused = S3Client.mayMeanOccupied(cause)
+        let refusedUpload = failure as? RefusedUpload
+        let cause = unconfirmed?.cause ?? refusedUpload?.cause ?? failure
+        let refused = refusedUpload != nil || S3Client.mayMeanOccupied(cause)
         guard refused || unconfirmed != nil else { throw cause }
         if Task.isCancelled {
             // Return straight away so pausing is quick. Nothing is recorded as

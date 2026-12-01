@@ -12,6 +12,11 @@ final class FakeBucket: URLProtocol {
         var parts: [Int: Data] = [:]
     }
 
+    enum InitiateFault {
+        case drop(URLError.Code)
+        case fail(Int)
+    }
+
     enum CompleteFault {
         /// Store the object, then drop the connection.
         case storeAndLoseResponse
@@ -29,6 +34,8 @@ final class FakeBucket: URLProtocol {
     struct State {
         var objects: [String: Data] = [:]
         var refusal = 403
+        /// Some servers only say AccessDenied when a key is taken.
+        var refusalCode = "ObjectImmutable"
         var allowOverwrite = false
         var honoursIfNoneMatch = true
         /// Number of PUTs that stay in flight, until `deliverHeldPuts`, after
@@ -74,12 +81,28 @@ final class FakeBucket: URLProtocol {
         var listedPrefixes: [String] = []
         var heads = 0
         /// Called as a plain PUT arrives, and again once it's stored.
+        /// Every plain PUT that arrives, stored or not.
+        var plainPuts = 0
+        /// Refuse every plain PUT with this, such as a proxy's size limit.
+        var putFailure: (status: Int, body: String)?
+        /// Bytes to report as sent for each plain PUT, in order. URLSession
+        /// doesn't report any itself for a custom protocol.
+        var putProgress: [[Int64]] = []
         var beforePut: ((String) -> Void)?
         var afterPut: ((String) -> Void)?
 
         var uploads: [String: Upload] = [:]
         /// Status for a refused initiate, for providers without multipart.
         var initiateFailure: (status: Int, body: String)?
+        /// Used up in order, before `initiateFailure`.
+        var initiateFaults: [InitiateFault] = []
+        var initiateRequests = 0
+        /// Called before the reply is sent.
+        var beforeInitiateReply: (() -> Void)?
+        /// Replaces the body of a successful reply to starting or completing
+        /// an upload.
+        var initiateReply: ((_ id: String) -> String)?
+        var completeReply: String?
         /// Another object takes the key as the upload starts, or when its
         /// first part arrives.
         var occupyOnInitiate: Data?
@@ -87,6 +110,7 @@ final class FakeBucket: URLProtocol {
         var refuseAbort = false
         /// Part number → how many times it still fails with a 500.
         var failingParts: [Int: Int] = [:]
+        var failingPartStatus = 500
         var partDelay: TimeInterval = 0
         /// Used up in order, one per complete request.
         var completeFaults: [CompleteFault] = []
@@ -166,7 +190,9 @@ final class FakeBucket: URLProtocol {
             }
         case "POST":
             if query["uploads"] != nil {
-                send(Self.with { Self.initiate(&$0, key: key) })
+                let reply = Self.with { Self.initiate(&$0, key: key) }
+                Self.with { $0.beforeInitiateReply }?()
+                send(reply)
             } else {
                 let body = String(decoding: Self.readBody(request), as: UTF8.self)
                 send(Self.with { Self.complete(&$0, key: key, id: query["uploadId"] ?? "", body: body) })
@@ -200,9 +226,19 @@ final class FakeBucket: URLProtocol {
     // MARK: Plain objects
 
     private func put(key: String, body: Data, ifNoneMatch: Bool) {
+        let progress = Self.with { s -> [Int64] in
+            s.plainPuts += 1
+            return s.putProgress.isEmpty ? [] : s.putProgress.removeFirst()
+        }
+        for sent in progress {
+            guard let task else { break }
+            task.delegate?.urlSession?(.shared, task: task, didSendBodyData: 0, totalBytesSent: sent,
+                                       totalBytesExpectedToSend: Int64(body.count))
+        }
         Self.with { $0.beforePut }?(key)
         let reply: Reply = Self.with { s in
             if ifNoneMatch { s.conditionalPuts += 1 }
+            if let failure = s.putFailure { return .status(failure.status, failure.body) }
             if s.holdPuts > 0 {
                 s.holdPuts -= 1
                 s.heldPuts.append((key, body, ifNoneMatch))
@@ -210,7 +246,7 @@ final class FakeBucket: URLProtocol {
                 return .drop(URLError(s.heldPutError))
             }
             if let refusal = Self.apply(&s, key: key, body: body, ifNoneMatch: ifNoneMatch) {
-                return .status(refusal, "<Error><Code>ObjectImmutable</Code></Error>")
+                return .status(refusal, "<Error><Code>\(s.refusalCode)</Code></Error>")
             }
             if s.loseResponses > 0 {
                 s.loseResponses -= 1
@@ -276,17 +312,25 @@ final class FakeBucket: URLProtocol {
     // MARK: Multipart
 
     private static func initiate(_ s: inout State, key: String) -> Reply {
-        if let failure = s.initiateFailure { return .status(failure.status, failure.body) }
+        s.initiateRequests += 1
         if let other = s.occupyOnInitiate { s.objects[key] = other }
+        if !s.initiateFaults.isEmpty {
+            switch s.initiateFaults.removeFirst() {
+            case .drop(let code): return .drop(URLError(code))
+            case .fail(let status): return .status(status, "<Error><Code>Failed</Code></Error>")
+            }
+        }
+        if let failure = s.initiateFailure { return .status(failure.status, failure.body) }
         if s.denyAll || (s.objects[key] != nil && !s.allowOverwrite) {
             s.refused.append(key)
-            return .status(s.refusal, "<Error><Code>ObjectImmutable</Code></Error>")
+            return .status(s.refusal, "<Error><Code>\(s.refusalCode)</Code></Error>")
         }
         s.initiated += 1
         // Characters that go wrong if the query is encoded one way for
         // signing and another way on the wire.
         let id = "up+/=\(s.initiated)"
         s.uploads[id] = Upload(key: key)
+        if let reply = s.initiateReply { return .status(200, reply(id)) }
         return .status(200, """
             <?xml version="1.0"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">\
             <Key>k</Key><UploadId>\(id)</UploadId></InitiateMultipartUploadResult>
@@ -300,7 +344,7 @@ final class FakeBucket: URLProtocol {
         guard s.uploads[id]?.key == key else { return .status(404, noSuchUpload) }
         if let left = s.failingParts[number], left > 0 {
             s.failingParts[number] = left - 1
-            return .status(500, "<Error><Code>InternalError</Code></Error>")
+            return .status(s.failingPartStatus, "<Error><Code>InternalError</Code></Error>")
         }
         guard md5 == Data(Insecure.MD5.hash(data: body)).base64EncodedString() else {
             s.badDigests += 1
@@ -344,7 +388,7 @@ final class FakeBucket: URLProtocol {
         case .storeAndReportError:
             return .status(200, "\n\n<Error><Code>InternalError</Code><Message>try again</Message></Error>")
         default:
-            return .status(200, """
+            return .status(200, s.completeReply ?? """
                 <?xml version="1.0"?>
                 <CompleteMultipartUploadResult><Key>k</Key><ETag>"x-1"</ETag></CompleteMultipartUploadResult>
                 """)
