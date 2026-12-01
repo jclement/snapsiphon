@@ -979,8 +979,9 @@ final class BackupIndex {
     /// Each kind of row has its own limit. Rows that never sent Complete can't
     /// push out the ones that protect stored files. The reverse matters too: a
     /// file's row is what stops it starting another upload on every run. Each
-    /// limit is what versions up to 1.0.2 used for all rows, so while the clock
-    /// moves forwards, this keeps every row they would. Only adding a row
+    /// limit is what versions up to 1.0.2 used for all rows, so this normally
+    /// keeps every row they would. Near the limit, it might not if the clock
+    /// goes back or `markMayComplete` puts a row back. Only adding a row
     /// removes others, and never the one just added.
     func recordUpload(_ upload: MultipartRecord, at now: Date) throws {
         try queue.sync {
