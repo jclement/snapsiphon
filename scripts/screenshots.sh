@@ -101,5 +101,20 @@ else
       IFS=: read -r state screen scroll <<< "$view"
       shot "$OUTPUT/$name/$state-$screen-$scroll.png" "$state" "$screen" "$scroll"
     done
+    shot "$OUTPUT/$name/hidden-backup-0.png" hidden backup 0
+  done
+  # The larger ordinary sizes keep the dashboard's one-screen layout, so it has
+  # the least room there.
+  for target in "small-xxxl:iPhone-SE-3rd-generation:extra-extra-extra-large" \
+                "medium-default:iPhone-17-Pro:large" \
+                "medium-xl:iPhone-17-Pro:extra-large" \
+                "medium-xxl:iPhone-17-Pro:extra-extra-large" \
+                "medium-xxxl:iPhone-17-Pro:extra-extra-extra-large" \
+                "big-xxxl:iPhone-17-Pro-Max:extra-extra-extra-large"; do
+    IFS=: read -r name device size <<< "$target"
+    boot "$name" "$device" "$size"
+    for state in hidden ready uploading; do
+      shot "$OUTPUT/$name/$state-backup-0.png" "$state" backup 0
+    done
   done
 fi

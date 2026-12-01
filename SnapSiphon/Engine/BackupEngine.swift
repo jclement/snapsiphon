@@ -203,7 +203,8 @@ final class BackupEngine: ObservableObject {
     #if DEBUG && targetEnvironment(simulator)
     /// Fills the app with made-up data for screenshots and design work. Only
     /// DEBUG simulator builds include it, so it can't run on a phone. Modes: "ready",
-    /// "uploading", "complete" and "setup" (not configured yet).
+    /// "uploading", "complete", "hidden" (complete, with Hidden photos and big
+    /// numbers, for layout checks) and "setup" (not configured yet).
     private func seedDemoState(_ mode: String) {
         // demoMode blocks real counts and, except in "setup", makes isConfigured true.
         demoUnconfigured = mode == "setup"
@@ -219,14 +220,18 @@ final class BackupEngine: ObservableObject {
         demoSettings.includeVideos = true
         demoSettings.favoritesOnly = false
         demoSettings.backupLivePhotoMovies = true
-        demoSettings.backupHiddenPhotos = false
+        demoSettings.backupHiddenPhotos = mode == "hidden"
         demoSettings.backupCutoff = nil
         settings = demoSettings
 
         // Everything else is worked out from these, so the screens always agree.
-        let complete = mode == "complete"
-        libraryVisiblePhotos = 10_528
-        libraryVisibleVideos = 1_742
+        let hidden = mode == "hidden"
+        let complete = mode == "complete" || hidden
+        libraryVisiblePhotos = hidden ? 24_863 : 10_528
+        libraryVisibleVideos = hidden ? 3_518 : 1_742
+        libraryHiddenPhotos = hidden ? 2_946 : 0
+        libraryHiddenVideos = hidden ? 128 : 0
+        hiddenItemCount = libraryHiddenPhotos + libraryHiddenVideos
         let allClips = 1_212
         storedSegments = {
             var s = BackupIndex.StoredSegments()
@@ -236,18 +241,22 @@ final class BackupEngine: ObservableObject {
             s.photoBytes = Int64(s.photoCount) * 3_300_000
             s.videoBytes = Int64(s.videoCount) * 41_000_000
             s.clipBytes = Int64(s.clipCount) * 3_900_000
+            s.hiddenPhotoCount = libraryHiddenPhotos
+            s.hiddenVideoCount = libraryHiddenVideos
+            s.hiddenPhotoBytes = Int64(s.hiddenPhotoCount) * 3_300_000
+            s.hiddenVideoBytes = Int64(s.hiddenVideoCount) * 41_000_000
             s.remainingPhotos = libraryVisiblePhotos - s.photoCount
             s.remainingVideos = libraryVisibleVideos - s.videoCount
             s.remainingClips = allClips - s.clipCount
             return s
         }()
         let s = storedSegments
-        uploadedPhotos = s.photoCount
-        uploadedVideos = s.videoCount
-        storedPhotoBytes = s.photoBytes
-        storedVideoBytes = s.videoBytes + s.clipBytes
+        uploadedPhotos = s.photoCount + s.hiddenPhotoCount
+        uploadedVideos = s.videoCount + s.hiddenVideoCount
+        storedPhotoBytes = s.photoBytes + s.hiddenPhotoBytes
+        storedVideoBytes = s.videoBytes + s.hiddenVideoBytes + s.clipBytes
         var c = BackupIndex.Counts()
-        c.uploaded = s.photoCount + s.videoCount + s.clipCount
+        c.uploaded = uploadedPhotos + uploadedVideos + s.clipCount
         c.pending = s.remainingPhotos + s.remainingVideos + s.remainingClips
         c.total = c.uploaded + c.pending
         c.uploadedBytes = storedPhotoBytes + storedVideoBytes

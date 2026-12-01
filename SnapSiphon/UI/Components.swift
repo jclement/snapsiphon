@@ -10,12 +10,15 @@ struct GaugePill: View {
     /// What VoiceOver says when the visible text is abbreviated ("eta", "4m").
     var spokenCaption: String? = nil
     var spokenValue: String? = nil
+    /// Symbols differ in height, so a shared one keeps a row's text level.
+    @ScaledMetric(relativeTo: .footnote) private var iconHeight: CGFloat = 18
 
     var body: some View {
         VStack(spacing: 4) {
             Image(systemName: systemImage)
                 .font(Theme.text(13, weight: .semibold))
                 .foregroundStyle(accent)
+                .frame(height: iconHeight)
             Text(value)
                 .font(Theme.mono(15, weight: .bold))
                 .foregroundStyle(Theme.textPrimary)
@@ -23,10 +26,12 @@ struct GaugePill: View {
             Text(caption.uppercased())
                 .font(Theme.mono(8, weight: .medium)).tracking(0.8)
                 .foregroundStyle(Theme.textSecondary)
-                .lineLimit(1)
+                .minimumScaleFactor(0.7).lineLimit(1)
         }
-        .frame(maxWidth: .infinity)
         .padding(.vertical, 11)
+        // Fills its row (see `gaugeTiles`), because a shrunken value is
+        // shorter than its neighbours.
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.hairline, lineWidth: 1))
         .accessibilityElement(children: .ignore)

@@ -118,6 +118,31 @@ struct FittingScrollView<Content: View>: View {
     }
 }
 
+/// Shows its content at the largest text size that fits along `axis`, from the
+/// user's own size down to the default. It never shrinks accessibility sizes,
+/// which have their own layouts, or sizes already at or below the default. If
+/// nothing fits, it uses the smallest of those sizes, and scrolls if asked to.
+struct FittingTextSize<Content: View>: View {
+    let axis: Axis.Set
+    var scrolls = false
+    @ViewBuilder var content: Content
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var sizes: [DynamicTypeSize] {
+        guard typeSize > .large, !typeSize.isAccessibilitySize else { return [typeSize] }
+        return DynamicTypeSize.allCases.filter { $0 >= .large && $0 <= typeSize }.reversed()
+    }
+
+    var body: some View {
+        ViewThatFits(in: axis) {
+            ForEach(sizes, id: \.self) { content.dynamicTypeSize($0) }
+            if scrolls, let smallest = sizes.last {
+                FittingScrollView { content }.dynamicTypeSize(smallest)
+            }
+        }
+    }
+}
+
 extension View {
     /// Speaks a long job's result ("✓ …", "✗ …" or "⚠ …"). The fast-changing
     /// progress text that comes before it is never announced.

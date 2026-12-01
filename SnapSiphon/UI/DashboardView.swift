@@ -90,6 +90,7 @@ struct DashboardView: View {
                         .lineLimit(1).minimumScaleFactor(0.6)
                     Text("Encrypted photo backup")
                         .font(Theme.mono(10)).foregroundStyle(Theme.textSecondary)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.6)
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isHeader)
@@ -119,11 +120,11 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: Configured — fills the screen, scrolling only for large text
+    // MARK: Configured — fills the screen, shrinking large text before it scrolls
 
     private var configuredBody: some View {
         VStack(spacing: 12) {
-            FittingScrollView {
+            FittingTextSize(axis: .vertical, scrolls: true) {
                 VStack(spacing: 12) {
                     if typeSize.isAccessibilitySize { header }
                     // The ring eats the remaining vertical space so it stays the hero.
@@ -141,6 +142,8 @@ struct DashboardView: View {
                     TimelineView(.periodic(from: .now, by: 1)) { context in
                         middleSection(now: context.date)
                     }
+                    // The ring gives up space before any of this text is cut off.
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
 
@@ -217,31 +220,39 @@ struct DashboardView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
-                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
-                    ForEach(legendRows) { row in
-                        // Modifiers on a GridRow apply to each cell, so the
-                        // first cell speaks for the whole row.
-                        GridRow {
-                            legendName(row)
-                                .gridColumnAlignment(.leading)
-                                .accessibilityElement(children: .ignore)
-                                .accessibilityLabel(row.kind.label)
-                                .accessibilityValue(legendSpokenValue(row))
-                            legendCount(row)
-                                .gridColumnAlignment(.trailing)
-                                .accessibilityHidden(true)
-                            legendBytes(row)
-                                .gridColumnAlignment(.trailing)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                }
+                FittingTextSize(axis: .horizontal) { legendGrid }
             }
             // Hidden album is never invisible: when it's excluded, say so.
             if engine.hiddenItemCount > 0 && !engine.settings.includeHidden {
                 Text("\(Format.count(engine.hiddenItemCount)) hidden excluded (Settings → Hidden album)")
                     .font(Theme.mono(10))
                     .foregroundStyle(Theme.textTertiary)
+            }
+        }
+    }
+
+    private var legendGrid: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+            ForEach(legendRows) { row in
+                // Modifiers on a GridRow apply to each cell, so the first cell
+                // speaks for the whole row.
+                GridRow {
+                    legendName(row)
+                        .gridColumnAlignment(.leading)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(row.kind.label)
+                        .accessibilityValue(legendSpokenValue(row))
+                    legendCount(row)
+                        .gridColumnAlignment(.trailing)
+                        .accessibilityHidden(true)
+                    legendBytes(row)
+                        .gridColumnAlignment(.trailing)
+                        .accessibilityHidden(true)
+                }
+                // One line each. Only a screen too narrow for the default text
+                // size needs the scaling.
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
             }
         }
     }
@@ -363,7 +374,7 @@ struct DashboardView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(readyLine)
                         .font(Theme.rounded(15, weight: .bold)).foregroundStyle(.black)
-                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.7)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2).minimumScaleFactor(0.7)
                     Text("Tap to back them up now")
                         .font(Theme.text(12)).foregroundStyle(.black.opacity(0.65))
                 }
@@ -425,7 +436,7 @@ struct DashboardView: View {
 
     @ViewBuilder private func gaugeRow(now: Date) -> some View {
         if isRunning {
-            AdaptiveStack(spacing: 8) {
+            gaugeTiles {
                 GaugePill(systemImage: "gauge.with.dots.needle.67percent",
                           value: Format.bytesPerSecond(engine.bytesPerSecond), caption: "speed", spokenCaption: "Upload speed")
                 GaugePill(systemImage: "clock.badge.checkmark",
@@ -440,7 +451,7 @@ struct DashboardView: View {
             }
         } else {
             VStack(spacing: 8) {
-                AdaptiveStack(spacing: 8) {
+                gaugeTiles {
                     GaugePill(systemImage: "clock.arrow.circlepath",
                               value: Format.relative(engine.lastBackupDate, now: now), caption: "last backup")
                     GaugePill(systemImage: "doc",
@@ -451,7 +462,7 @@ struct DashboardView: View {
                               caption: "est. left", accent: .orange,
                               spokenCaption: "Estimated data left")
                 }
-                AdaptiveStack(spacing: 8) {
+                gaugeTiles {
                     GaugePill(systemImage: "photo.stack",
                               value: Format.count(engine.counts.total), caption: "in library")
                     GaugePill(systemImage: "tray.and.arrow.up",
@@ -462,6 +473,12 @@ struct DashboardView: View {
                 }
             }
         }
+    }
+
+    /// A row of tiles, all as tall as the tallest.
+    private func gaugeTiles<Tiles: View>(@ViewBuilder _ tiles: () -> Tiles) -> some View {
+        AdaptiveStack(spacing: 8, content: tiles)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     private func infoPanel(icon: String, color: Color, spinning: Bool,
