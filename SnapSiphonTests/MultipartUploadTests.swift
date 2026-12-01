@@ -450,6 +450,8 @@ final class MultipartUploadTests: XCTestCase {
         final class FullLedger: MultipartLedger {
             func recordUpload(_ upload: MultipartRecord) throws { throw CocoaError(.fileWriteOutOfSpace) }
             func recordedUploads(destination: String, key: String?) -> [MultipartRecord] { [] }
+            func markMayComplete(_ upload: MultipartRecord) throws {}
+            func neverSentComplete(_ upload: MultipartRecord) -> Bool { false }
             func forgetUpload(_ upload: MultipartRecord) {}
             func noteAbortRefused(_ upload: MultipartRecord) {}
         }
@@ -556,7 +558,7 @@ final class MultipartUploadTests: XCTestCase {
         let upload = MultipartRecord(destination: here.config.destinationID, key: "p/x", uploadID: "1")
         try index.recordUpload(upload)
         await elsewhere.cleanUpEarlierUploads()
-        try await elsewhere.settleEarlierUploads(to: "p/x")
+        _ = try await elsewhere.settleEarlierUploads(to: "p/x")
         elsewhere.abandonUpload(upload)   // even if it's asked directly
         try await assertNoAbort()
         XCTAssertEqual(recorded(index), [upload])
@@ -629,6 +631,8 @@ final class MultipartUploadTests: XCTestCase {
         var recordedCount: Int { lock.withLock { count } }
         func recordUpload(_ upload: MultipartRecord) throws { lock.withLock { count += 1 } }
         func recordedUploads(destination: String, key: String?) -> [MultipartRecord] { [] }
+        func markMayComplete(_ upload: MultipartRecord) throws {}
+        func neverSentComplete(_ upload: MultipartRecord) -> Bool { false }
         func forgetUpload(_ upload: MultipartRecord) {}
         func noteAbortRefused(_ upload: MultipartRecord) {}
     }

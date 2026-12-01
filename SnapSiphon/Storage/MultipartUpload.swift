@@ -16,6 +16,10 @@ struct UploadLimits {
     /// The most S3 accepts in one PUT.
     var maximumSinglePut: Int64 = 5_000_000_000
 
+    /// Whether a file this size, once encrypted, is sent with multipart.
+    /// `uploadObject` and the check after a skipped abort must agree on this.
+    func usesMultipart(forFileSize size: Int64) -> Bool { size > multipartThreshold }
+
     /// Part size for a file: the usual one, grown in whole MiB when the file
     /// wouldn't otherwise fit. Every part but the last is this size, which
     /// Cloudflare R2 requires.
@@ -102,7 +106,7 @@ extension S3Client {
         let tracker = UploadProgress(total: size, report: progress)
         var startRefusal: Error?
 
-        if size > limits.multipartThreshold {
+        if limits.usesMultipart(forFileSize: size) {
             do {
                 return try await uploadInParts(fileURL: fileURL, size: size, key: key,
                                                contentType: contentType,
@@ -151,13 +155,54 @@ extension S3Client {
     /// file could be sent again while storage is still finishing it. Throws if
     /// that can't be confirmed. If aborting isn't allowed, there's nothing
     /// more to wait for.
-    func settleEarlierUploads(to key: String) async throws {
+    ///
+    /// An upload that never sent Complete can't create an object, so failing
+    /// to abort it doesn't throw. Its error is returned instead, and then the
+    /// file may only be sent with a single PUT (see `requireSinglePut`).
+    /// Another multipart upload could leave more parts behind on every try.
+    ///
+    /// Pass the returned error back in for each name tried for the same file.
+    /// It's kept, and other uploads that never sent Complete aren't waited on.
+    func settleEarlierUploads(to key: String, unsettled previous: Error? = nil) async throws -> Error? {
         let earlier = ledger?.recordedUploads(destination: config.destinationID, key: key) ?? []
+        var unsettled = previous
+        var skipped: [MultipartRecord] = []
         for upload in earlier where !ActiveUploads.contains(upload) {
-            if case .unknown(let error) = await abort(upload, timeout: Self.completeTimeout) {
-                throw error
+            let looksHarmless = ledger?.neverSentComplete(upload) ?? false
+            if looksHarmless && unsettled != nil {
+                skipped.append(upload)
+                continue
+            }
+            let timeout = looksHarmless ? Self.abortTimeout : Self.completeTimeout
+            guard case .unknown(let error) = await abort(upload, timeout: timeout) else { continue }
+            // A cancelled abort also has an unknown result.
+            guard looksHarmless, (error as? URLError)?.code != .cancelled else { throw error }
+            try Task.checkCancellation()
+            unsettled = error
+            skipped.append(upload)
+        }
+        guard let unsettled else { return nil }
+        try Task.checkCancellation()
+        // Checked only now, because any of them could have sent Complete during
+        // the waits above. An upload is active from before it's recorded until
+        // after Complete, and is marked in between. Once it's not active, its
+        // mark is final, so this order matters.
+        for upload in skipped {
+            guard !ActiveUploads.contains(upload), ledger?.neverSentComplete(upload) == true else {
+                throw unsettled
             }
         }
+        return unsettled
+    }
+
+    /// Throws `unsettled`, the error from `settleEarlierUploads`, if this file
+    /// would use multipart. Don't treat it as a failed upload. Nothing was
+    /// sent, and an abort's 409 or 412 doesn't mean the key is taken.
+    func requireSinglePut(of fileURL: URL, after unsettled: Error?) throws {
+        guard let unsettled,
+              limits.usesMultipart(forFileSize: try Self.fileSize(of: fileURL)) else { return }
+        try Task.checkCancellation()
+        throw unsettled
     }
 
     /// Discard whatever earlier runs left at this destination. Stops at the
@@ -242,6 +287,8 @@ extension S3Client {
                                           bytesPerSecond: bytesPerSecond,
                                           onRetry: onRetry, progress: progress)
             try Task.checkCancellation()
+            // Later runs rely on this being saved before Complete is sent.
+            try ledger?.markMayComplete(upload)
         } catch {
             // Completion hasn't been asked for, so nothing can have been stored.
             abandonUpload(upload)

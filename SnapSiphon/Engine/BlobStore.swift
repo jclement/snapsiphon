@@ -96,6 +96,9 @@ struct BlobStore {
         let encryptedURL = work.encrypted.appendingPathComponent("\(UUID().uuidString).age")
         defer { try? FileManager.default.removeItem(at: encryptedURL) }
         var digests: AssetProcessor.EncryptDigests?
+        // Once set, no name may use multipart. It's kept for every name, as an
+        // alternate has no record of its own to stop it.
+        var unsettled: Error?
 
         for attempt in 0...Self.maximumAlternates {
             let isPrimary = attempt == 0
@@ -115,17 +118,21 @@ struct BlobStore {
 
             // Before looking, so an upload that was paused or interrupted can't
             // land after we've decided the file isn't there.
-            try await client.settleEarlierUploads(to: key)
-            if let remote = try await S3Client.withRetries(onRetry: onRetry, {
+            unsettled = try await client.settleEarlierUploads(to: key, unsettled: unsettled)
+            let remote = try await S3Client.withRetries(onRetry: onRetry) {
                 try await client.headObject(key: key)
-            }) {
-                if isPrimary && !forceUpload {
-                    // A provider that omits Content-Length leaves the size
-                    // unknown, recorded as 0.
-                    return Stored(uuid: name, encryptedBytes: remote.size ?? 0,
-                                  plaintextHash: plainHash, ciphertextHash: nil,
-                                  alreadyPresent: true, replacedUUID: nil)
-                }
+            }
+            if let remote, isPrimary && !forceUpload {
+                // A provider that omits Content-Length leaves the size
+                // unknown, recorded as 0.
+                return Stored(uuid: name, encryptedBytes: remote.size ?? 0,
+                              plaintextHash: plainHash, ciphertextHash: nil,
+                              alreadyPresent: true, replacedUUID: nil)
+            }
+            // The encrypted file is always larger. If this one is already too
+            // big, don't download or encrypt anything on every try.
+            try client.requireSinglePut(of: plaintextURL, after: unsettled)
+            if remote != nil {
                 if let blob = try await provenBlob(key: key, plainHash: plainHash,
                                                    uploadedHash: nil, onRetry: onRetry) {
                     return adopted(blob)
@@ -143,6 +150,9 @@ struct BlobStore {
                                                         recipients: recipients)
                 digests = sealed
             }
+            // The check that counts, on the size that's sent. It's outside the
+            // `do` below, so it can't look like a refused upload.
+            try client.requireSinglePut(of: encryptedURL, after: unsettled)
 
             onPhase?(.uploading)
             do {

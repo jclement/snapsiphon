@@ -31,6 +31,12 @@ final class FakeBucket: URLProtocol {
         case fail(Int)
     }
 
+    enum AbortFault {
+        case fail(Int)
+        case drop(URLError.Code)
+        case hang
+    }
+
     struct State {
         var objects: [String: Data] = [:]
         var refusal = 403
@@ -108,6 +114,16 @@ final class FakeBucket: URLProtocol {
         var occupyOnInitiate: Data?
         var occupyOnFirstPart: Data?
         var refuseAbort = false
+        /// What goes wrong with an abort of this upload ID, or nil. Nothing is
+        /// aborted if it returns a fault.
+        var abortFault: ((_ id: String) -> AbortFault?)?
+        /// Called as an abort or Complete arrives, outside the lock.
+        var beforeAbort: ((_ id: String) -> Void)?
+        var beforeComplete: ((_ id: String) -> Void)?
+        /// The ID and timeout of every abort, in order.
+        var abortRequests: [(id: String, timeout: TimeInterval)] = []
+        /// The key of every object download.
+        var downloads: [String] = []
         /// Part number → how many times it still fails with a 500.
         var failingParts: [Int: Int] = [:]
         var failingPartStatus = 500
@@ -195,10 +211,15 @@ final class FakeBucket: URLProtocol {
                 send(reply)
             } else {
                 let body = String(decoding: Self.readBody(request), as: UTF8.self)
+                Self.with { $0.beforeComplete }?(query["uploadId"] ?? "")
                 send(Self.with { Self.complete(&$0, key: key, id: query["uploadId"] ?? "", body: body) })
             }
         case "DELETE":
-            send(Self.with { Self.abort(&$0, id: query["uploadId"] ?? "") })
+            let id = query["uploadId"] ?? ""
+            let timeout = request.timeoutInterval
+            Self.with { $0.abortRequests.append((id, timeout)) }
+            Self.with { $0.beforeAbort }?(id)
+            send(Self.with { Self.abort(&$0, id: id) })
         case "HEAD":
             let failed = Self.with { s -> Bool in
                 s.heads += 1
@@ -217,7 +238,10 @@ final class FakeBucket: URLProtocol {
                 return list(bucket: key, prefix: query["prefix"] ?? "",
                             token: query["continuation-token"])
             }
-            let (object, fail, error) = Self.with { ($0.objects[key], $0.failReads, $0.readError) }
+            let (object, fail, error) = Self.with { s in
+                s.downloads.append(key)
+                return (s.objects[key], s.failReads, s.readError)
+            }
             if let error { return send(.drop(error)) }
             if fail { respond(403) } else { respond(object == nil ? 404 : 200, object ?? Data()) }
         }
@@ -397,6 +421,12 @@ final class FakeBucket: URLProtocol {
 
     private static func abort(_ s: inout State, id: String) -> Reply {
         s.aborts += 1
+        switch s.abortFault?(id) {
+        case .fail(let status): return .status(status, "<Error><Code>Failed</Code></Error>")
+        case .drop(let code): return .drop(URLError(code))
+        case .hang: return .never
+        case nil: break
+        }
         if s.refuseAbort { return .status(403, "<Error><Code>AccessDenied</Code></Error>") }
         if let upload = s.uploads[id] { s.abortedKeys.append(upload.key) }
         // Like nanos3, where an abort waits for a running Complete.

@@ -73,9 +73,18 @@ final class BackupIndex {
             CREATE TABLE IF NOT EXISTS multipart_uploads (
                 uploadID TEXT NOT NULL, destination TEXT NOT NULL, key TEXT NOT NULL,
                 startedAt REAL NOT NULL, refusals INTEGER NOT NULL DEFAULT 0,
+                mayComplete INTEGER NOT NULL DEFAULT 1,
                 PRIMARY KEY (destination, key, uploadID)
             );
         """)
+        // Versions up to 1.0.2 don't save whether Complete may have been sent,
+        // so the default has to be that it was. That covers their old rows,
+        // and any they add after a downgrade.
+        let hasMayComplete = db.scalarInt(
+            "SELECT COUNT(*) FROM pragma_table_info('multipart_uploads') WHERE name='mayComplete';")
+        if hasMayComplete == 0 {
+            db.exec("ALTER TABLE multipart_uploads ADD COLUMN mayComplete INTEGER NOT NULL DEFAULT 1;")
+        }
         try createStoredCopies()
         // Crash recovery: mid-flight rows go back to pending (blobs from a PUT
         // that finished without being recorded are ignorable orphans).
@@ -962,18 +971,69 @@ final class BackupIndex {
 
     /// Saved before the first part is sent, so it survives the app being killed.
     func recordUpload(_ upload: MultipartRecord) throws {
+        try recordUpload(upload, at: Date())
+    }
+
+    /// `now` is for tests.
+    ///
+    /// Each kind of row has its own limit. Rows that never sent Complete can't
+    /// push out the ones that protect stored files. The reverse matters too: a
+    /// file's row is what stops it starting another upload on every run. Each
+    /// limit is what versions up to 1.0.2 used for all rows, so while the clock
+    /// moves forwards, this keeps every row they would. Only adding a row
+    /// removes others, and never the one just added.
+    func recordUpload(_ upload: MultipartRecord, at now: Date) throws {
         try queue.sync {
             try db.durably {
-                try db.execThrowing(
-                    "INSERT OR REPLACE INTO multipart_uploads(uploadID, destination, key, startedAt) VALUES(?,?,?,?);",
-                    [.text(upload.uploadID), .text(upload.destination), .text(upload.key), .date(Date())])
-                // Servers expire abandoned uploads themselves, so the oldest matter least.
+                // Not REPLACE, which would lose the mark if a server reuses an ID.
                 try db.execThrowing("""
-                    DELETE FROM multipart_uploads WHERE rowid NOT IN
-                        (SELECT rowid FROM multipart_uploads ORDER BY startedAt DESC, rowid DESC LIMIT ?);
-                    """, [.int(Int64(MultipartRecord.maximumKept))])
+                    INSERT INTO multipart_uploads(uploadID, destination, key, startedAt, mayComplete)
+                    VALUES(?,?,?,?,0)
+                    ON CONFLICT(destination, key, uploadID)
+                    DO UPDATE SET startedAt=excluded.startedAt, refusals=0;
+                    """, [.text(upload.uploadID), .text(upload.destination), .text(upload.key), .date(now)])
+                for mark in ["mayComplete=0", "mayComplete<>0"] {
+                    try db.execThrowing("""
+                        DELETE FROM multipart_uploads
+                        WHERE \(mark) AND rowid NOT IN
+                            (SELECT rowid FROM multipart_uploads WHERE \(mark)
+                             ORDER BY (destination=? AND key=? AND uploadID=?) DESC,
+                                      startedAt DESC, rowid DESC LIMIT ?);
+                        """, Self.match(upload) + [.int(Int64(MultipartRecord.maximumKept))])
+                }
             }
         }
+    }
+
+    /// Puts the row back if it has been removed to make room. Nothing is
+    /// removed here, as that could be another row with this mark. There can
+    /// be slightly more than the limit until the next upload is recorded.
+    func markMayComplete(_ upload: MultipartRecord) throws {
+        try queue.sync {
+            try db.durably {
+                try db.execThrowing("""
+                    INSERT INTO multipart_uploads(uploadID, destination, key, startedAt, mayComplete)
+                    VALUES(?,?,?,?,1)
+                    ON CONFLICT(destination, key, uploadID) DO UPDATE SET mayComplete=1;
+                    """, [.text(upload.uploadID), .text(upload.destination), .text(upload.key), .date(Date())])
+            }
+        }
+    }
+
+    /// Counts a row that says so. A failed read counts as 0, so it can't be
+    /// mistaken for one.
+    func neverSentComplete(_ upload: MultipartRecord) -> Bool {
+        queue.sync {
+            db.scalarInt("""
+                SELECT COUNT(*) FROM multipart_uploads
+                WHERE destination=? AND key=? AND uploadID=? AND mayComplete=0;
+                """, Self.match(upload)) == 1
+        }
+    }
+
+    /// Values for "destination=? AND key=? AND uploadID=?".
+    private static func match(_ upload: MultipartRecord) -> [SQLiteDatabase.SQLiteValue] {
+        [.text(upload.destination), .text(upload.key), .text(upload.uploadID)]
     }
 
     /// Uploads to one destination, optionally just for one key.
