@@ -1,0 +1,36 @@
+SnapSiphon encrypts photos and videos on iPhone, then backs them up to S3-compatible storage chosen by the user. There is no SnapSiphon account or backup server. Storage is required, so we have set up a temporary bucket for this review. It is only for App Review. Please use a device with a few sample photos, not personal ones. Keep the total under 500 MB.
+
+TEST STORAGE
+Endpoint host: <ENDPOINT_HOST>
+Region: <REGION>
+Bucket: <BUCKET>
+Key prefix (folder): <FOLDER>
+Path-style addressing: <PATH_STYLE>
+Access key ID: <ACCESS_KEY_ID>
+Secret access key: <SECRET_ACCESS_KEY>
+Session token: leave blank
+Available until: <AVAILABLE_UNTIL>
+Spare folders: <SPARE_FOLDER_1>, <SPARE_FOLDER_2>
+
+BACK UP
+1. Open the app. It creates an encryption key automatically.
+2. On the Backup tab, tap "Storage bucket". Enter the details above and tap "Save & Test". Wait for the success message.
+3. Return to the Backup tab. Allow photo access if asked. Full or limited access works; with limited access, select a few photos.
+4. Tap "Back Up Now" and keep the app open until it finishes. The Activity tab shows progress and any errors.
+5. Open Settings. Unlock with Face ID, Touch ID or the passcode if asked. Under "Verify backups", tap "Verify all backups".
+
+If you see "Existing backup found", choose "Use a different folder" and enter a spare folder name above as the key prefix. This can happen after reinstalling or changing devices. The test storage does not allow deletion, so cleanup will be refused.
+
+RESTORING PHOTOS
+Photos are restored on a computer, not in the app. This is intentional: people can recover their files without the app. To see the exported script, go to Settings > Disaster recovery > Restore script and choose "Without secrets". If you want to run it, you need Python 3.8 or later, the age tool or Python's "cryptography" package, the storage secret above and this phone's encryption secret. To get the encryption secret, go to Settings > Encryption key and tap the eye beside "THIS PHONE". Please do not send us that key. Steps: https://www.straybits.ca/snapsiphon/support#restore
+
+OTHER NOTES
+- The app is free. Backups run while it is open.
+- Face ID, Touch ID or the passcode protects Settings after setup, and exports that contain secrets.
+- Optional reminders are local notifications. There is no push server.
+- iOS may download originals from iCloud Photos before they are encrypted.
+- Uploads are limited to Wi-Fi by default. To change this, go to Settings > Conditions.
+- The app has no ads, analytics or tracking.
+
+Privacy: https://www.straybits.ca/snapsiphon/privacy
+Support: https://www.straybits.ca/snapsiphon/support

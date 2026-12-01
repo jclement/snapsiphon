@@ -181,6 +181,8 @@ final class PhotoLibrary {
         let uti: String
         let filename: String
         let byteSize: Int64
+        /// Whether the photo was in the Hidden album when it was fetched.
+        let isHidden: Bool
     }
 
     /// Write the asset's original resource to `destination`, returning its
@@ -201,7 +203,7 @@ final class PhotoLibrary {
             ?? resources.first { $0.type == .fullSizePhoto || $0.type == .fullSizeVideo }
             ?? resources.first
         guard let resource else { throw ExportError.noResource }
-        return try await writeResource(resource, to: destination)
+        return try await writeResource(resource, of: asset, to: destination)
     }
 
     /// Export a Live Photo's paired motion clip (the ~3 s video that plays on
@@ -213,7 +215,7 @@ final class PhotoLibrary {
         let resource = resources.first { $0.type == .fullSizePairedVideo }
             ?? resources.first { $0.type == .pairedVideo }
         guard let resource else { throw ExportError.noResource }
-        return try await writeResource(resource, to: destination)
+        return try await writeResource(resource, of: asset, to: destination)
     }
 
     private func fetchAsset(_ localIdentifier: String, allowHidden: Bool) throws -> PHAsset {
@@ -225,7 +227,8 @@ final class PhotoLibrary {
         return asset
     }
 
-    private func writeResource(_ resource: PHAssetResource, to destination: URL) async throws -> Exported {
+    private func writeResource(_ resource: PHAssetResource, of asset: PHAsset,
+                               to destination: URL) async throws -> Exported {
         try? FileManager.default.removeItem(at: destination)
         let options = PHAssetResourceRequestOptions()
         options.isNetworkAccessAllowed = true  // fetch from iCloud if needed
@@ -242,6 +245,7 @@ final class PhotoLibrary {
             }
         }
         let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? Int64) ?? nil
-        return Exported(uti: uti, filename: filename, byteSize: size ?? 0)
+        return Exported(uti: uti, filename: filename, byteSize: size ?? 0,
+                        isHidden: asset.isHidden)
     }
 }

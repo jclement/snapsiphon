@@ -226,6 +226,7 @@ final class AgeKeyManager: ObservableObject {
     }
 
     private func write(_ value: String, account: String) throws {
+        guard DemoMode.allowsKeychainWrites else { throw DemoMode.Blocked() }
         let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -255,6 +256,7 @@ final class AgeKeyManager: ObservableObject {
     }
 
     private func delete(account: String) {
+        guard DemoMode.allowsKeychainWrites else { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

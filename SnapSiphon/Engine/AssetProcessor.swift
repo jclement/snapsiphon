@@ -7,7 +7,7 @@ import CryptoKit
 struct AssetProcessor {
     let photos: PhotoLibrary
     let client: S3Client
-    let tempDir: URL
+    let work: WorkFolders
     let blobs: BlobStore
     /// Whether Hidden-album assets may be exported (mirrors the setting).
     let allowHidden: Bool
@@ -28,6 +28,7 @@ struct AssetProcessor {
         var ciphertextHash: String
         var alreadyPresent: Bool
         var replacedUUID: String?     // see BlobStore.Stored
+        var isHidden: Bool            // see PhotoLibrary.Exported
     }
 
     /// Hashes produced in the single encrypt pass: sha256 of the source (for
@@ -46,8 +47,24 @@ struct AssetProcessor {
                  onPhase: ((Phase) -> Void)? = nil,
                  onRetry: ((Int, Swift.Error) -> Void)? = nil,
                  progress: @escaping (Double) -> Void) async throws -> Result {
+        do {
+            return try await exportAndStore(record, forceUpload: forceUpload,
+                                            bytesPerSecond: bytesPerSecond, onMeta: onMeta,
+                                            onPhase: onPhase, onRetry: onRetry, progress: progress)
+        } catch {
+            throw DiskSpace.clarify(error)
+        }
+    }
+
+    private func exportAndStore(_ record: AssetRecord,
+                                forceUpload: Bool,
+                                bytesPerSecond: Double,
+                                onMeta: ((String, Int64) -> Void)?,
+                                onPhase: ((Phase) -> Void)?,
+                                onRetry: ((Int, Swift.Error) -> Void)?,
+                                progress: @escaping (Double) -> Void) async throws -> Result {
         let token = UUID().uuidString
-        let originalURL = tempDir.appendingPathComponent("\(token).orig")
+        let originalURL = work.plaintext.appendingPathComponent("\(token).orig")
         defer { try? FileManager.default.removeItem(at: originalURL) }
 
         // 1. Export the untouched original (learns the real filename/size,
@@ -66,9 +83,7 @@ struct AssetProcessor {
         }
         // PhotoKit writes the export for us; immediately tighten its on-disk
         // protection before hashing or doing any other work with it.
-        try FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.complete],
-            ofItemAtPath: originalURL.path)
+        try WorkFolders.protect(originalURL, WorkFolders.plaintextProtection)
         onMeta?(exported.filename, exported.byteSize)
         // Conservative age overhead estimate: one 16-byte authentication tag
         // per STREAM chunk, a payload nonce, and the bounded recipient/header
@@ -76,8 +91,8 @@ struct AssetProcessor {
         let chunks = max(Int64(1),
                          (exported.byteSize + Int64(Age.chunkSize) - 1) / Int64(Age.chunkSize))
         let estimatedCiphertext = exported.byteSize + chunks * 16 + 65_552
-        if estimatedCiphertext > S3Client.maximumSinglePutBytes {
-            throw S3Error.objectTooLarge(estimatedCiphertext)
+        if estimatedCiphertext > client.limits.maximumObject {
+            throw S3Error.objectTooLarge(estimatedCiphertext, limit: client.limits.maximumObject)
         }
 
         // 2. Hash, dedup, encrypt and upload.
@@ -91,7 +106,8 @@ struct AssetProcessor {
                       plaintextHash: stored.plaintextHash,
                       ciphertextHash: stored.ciphertextHash ?? record.ciphertextHash ?? "",
                       alreadyPresent: stored.alreadyPresent,
-                      replacedUUID: stored.replacedUUID)
+                      replacedUUID: stored.replacedUUID,
+                      isHidden: exported.isHidden)
     }
 
     /// Stream `source` through the age encryptor into `destination`.
@@ -100,13 +116,9 @@ struct AssetProcessor {
                             recipients: [Age.Recipient]) throws -> EncryptDigests {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
-        guard FileManager.default.createFile(
-            atPath: destination.path,
-            contents: nil,
-            attributes: [.protectionKey: FileProtectionType.complete]
-        ) else {
-            throw CocoaError(.fileWriteUnknown)
-        }
+        // Unlike createFile, this says why it failed (a full disk, say).
+        try Data().write(to: destination)
+        try WorkFolders.protect(destination, WorkFolders.encryptedProtection)
         let output = try FileHandle(forWritingTo: destination)
         defer { try? output.close() }
 

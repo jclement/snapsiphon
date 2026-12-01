@@ -3,6 +3,7 @@ import SwiftUI
 struct KeysView: View {
     @EnvironmentObject var engine: BackupEngine
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
 
     // Observe the key manager directly so the list refreshes the instant a key
     // is added/removed (the view otherwise only observes `engine`).
@@ -39,7 +40,7 @@ struct KeysView: View {
 
                 if !manager.recipients.isEmpty {
                     Text("Keys apply to future uploads. Files already backed up stay encrypted to the keys that were configured when they were uploaded.")
-                        .font(.system(size: 12)).foregroundStyle(Theme.textTertiary)
+                        .font(Theme.text(12)).foregroundStyle(Theme.textTertiary)
                         .padding(.horizontal, 4)
                 }
             }
@@ -69,6 +70,7 @@ struct KeysView: View {
             Button("Discard & generate new", role: .destructive) {
                 do {
                     let pair = try manager.replaceIdentity()
+                    engine.noteRecipientsChanged()
                     generatedSecret = pair.secret
                     showSecret = false
                 } catch {
@@ -106,7 +108,7 @@ struct KeysView: View {
                 Label("Encrypted on-device, to every key", systemImage: "lock.shield.fill")
                     .font(Theme.rounded(15, weight: .semibold)).foregroundStyle(Theme.textPrimary)
                 Text("SnapSiphon encrypts each photo with [age](https://age-encryption.org) to **all** the recipients below — any one of the matching secret keys can restore it. Add a software key, your laptop's key, an offline backup key, or a hardware key: **Secure Enclave** (`age1se1…`) and **YubiKey** (`age1yubikey1…`) recipients work here, and only the hardware can decrypt. Your provider only ever sees ciphertext.")
-                    .font(.system(size: 13)).foregroundStyle(Theme.textSecondary)
+                    .font(Theme.text(13)).foregroundStyle(Theme.textSecondary)
                     .tint(Theme.teal)
             }
         }
@@ -115,10 +117,12 @@ struct KeysView: View {
     private var recipientsCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 0) {
-                HStack {
+                AdaptiveStack {
                     Text("RECIPIENTS").font(Theme.mono(10, weight: .medium)).tracking(1)
                         .foregroundStyle(Theme.teal)
-                    Spacer()
+                        .accessibilityLabel("Recipients")
+                        .accessibilityAddTraits(.isHeader)
+                    if !typeSize.isAccessibilitySize { Spacer() }
                     Text("\(manager.recipients.count) key\(manager.recipients.count == 1 ? "" : "s")")
                         .font(Theme.mono(10)).foregroundStyle(Theme.textSecondary)
                 }
@@ -140,12 +144,34 @@ struct KeysView: View {
         return nil
     }
 
+    /// "This phone's key, ending in q r 7 x": enough to tell keys apart by ear.
+    private func spokenName(_ recipient: String) -> String {
+        let kind: String
+        if manager.identityRecipient == recipient {
+            kind = "This phone's key"
+        } else if recipient.hasPrefix("age1se1") {
+            kind = "Secure Enclave public key"
+        } else if recipient.hasPrefix("age1yubikey1") {
+            kind = "YubiKey public key"
+        } else {
+            kind = "Public key"
+        }
+        let ending = recipient.suffix(4).map(String.init).joined(separator: " ")
+        return "\(kind), ending in \(ending)"
+    }
+
+    private func copy(_ text: String) {
+        UIPasteboard.general.string = text
+        AccessibilityNotification.Announcement("Copied").post()
+    }
+
     private func recipientRow(_ recipient: String) -> some View {
         let isPair = manager.identityRecipient == recipient
         let kind = recipientKind(recipient)
-        return HStack(alignment: .top, spacing: 10) {
+        let name = spokenName(recipient)
+        return AdaptiveStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
+                AdaptiveStack(spacing: 6) {
                     Pill(text: isPair ? "★ THIS PHONE" : "PUBLIC-ONLY",
                          color: isPair ? Theme.violet : Theme.teal, filled: isPair)
                     if let kind { Pill(text: kind.label, color: kind.color, filled: true) }
@@ -155,11 +181,20 @@ struct KeysView: View {
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            Spacer(minLength: 4)
-            VStack(spacing: 12) {
-                Button { UIPasteboard.general.string = recipient } label: {
-                    Image(systemName: "doc.on.doc").font(.system(size: 14)).foregroundStyle(Theme.teal)
+            // Reading out 60 random characters helps nobody. The last few are
+            // enough to tell keys apart, and Copy gives the whole key.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(name)
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 4) }
+            // Stacked beside the key, or in a row below it once the text is large.
+            let buttonLayout = typeSize.isAccessibilitySize
+                ? AnyLayout(HStackLayout(spacing: 32)) : AnyLayout(VStackLayout(spacing: 12))
+            buttonLayout {
+                Button { copy(recipient) } label: {
+                    Image(systemName: "doc.on.doc").font(Theme.text(14)).foregroundStyle(Theme.teal)
+                        .iconTapTarget()
                 }
+                .accessibilityLabel("Copy \(name)")
                 if isPair {
                     // Reveal the secret for backup — gated behind Face ID/passcode.
                     Button {
@@ -171,12 +206,18 @@ struct KeysView: View {
                             }
                         }
                     } label: {
-                        Image(systemName: "eye").font(.system(size: 14)).foregroundStyle(Theme.violet)
+                        Image(systemName: "eye").font(Theme.text(14)).foregroundStyle(Theme.violetText)
+                            .iconTapTarget()
                     }
+                    .accessibilityLabel("Reveal this phone's secret key")
+                    .accessibilityHint("Requires Face ID or your passcode")
                 }
                 Button { pendingRemoval = recipient } label: {
-                    Image(systemName: "trash").font(.system(size: 14)).foregroundStyle(.red)
+                    Image(systemName: "trash").font(Theme.text(14)).foregroundStyle(.red)
+                        .iconTapTarget()
                 }
+                .accessibilityLabel("Remove \(name)")
+                .accessibilityHint("Asks you to confirm first")
             }
         }
     }
@@ -187,25 +228,27 @@ struct KeysView: View {
                 Label("Save your secret key now", systemImage: "exclamationmark.triangle.fill")
                     .font(Theme.rounded(15, weight: .semibold)).foregroundStyle(.orange)
                 Text("This is the only key that can decrypt backups made with the pair you just generated. If you lose it, those photos are gone. Store it in a password manager.")
-                    .font(.system(size: 13)).foregroundStyle(Theme.textSecondary)
+                    .font(Theme.text(13)).foregroundStyle(Theme.textSecondary)
                 Group {
                     if showSecret {
                         Text(secret).font(Theme.mono(12)).foregroundStyle(Theme.textPrimary)
                             .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                            .speechSpellsOutCharacters()
                     } else {
                         Text(String(repeating: "•", count: 48)).font(Theme.mono(12))
                             .foregroundStyle(Theme.textTertiary)
+                            .accessibilityLabel("Secret key, hidden")
                     }
                 }
                 .padding(12)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surfaceHi))
 
-                HStack {
+                AdaptiveStack {
                     GhostButton(title: showSecret ? "Hide" : "Reveal",
                                 systemImage: showSecret ? "eye.slash" : "eye") { showSecret.toggle() }
                     GhostButton(title: "Copy", systemImage: "doc.on.doc", tint: Theme.teal) {
-                        UIPasteboard.general.string = secret
+                        copy(secret)
                     }
                     GhostButton(title: "Done", systemImage: "checkmark", tint: .green) {
                         generatedSecret = nil
@@ -226,7 +269,7 @@ struct KeysView: View {
                 Text("Add a key").font(Theme.rounded(16, weight: .semibold))
                     .foregroundStyle(Theme.textPrimary)
                 Text("Paste a public key (age1… / age1se1… / age1yubikey1…) to encrypt to it — or a secret key (AGE-SECRET-KEY-…) to make it THIS PHONE's identity, e.g. when migrating an install.")
-                    .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                    .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                 FieldRow(label: pastedIsSecret ? "age identity (secret)" : "age recipient",
                          placeholder: "age1… / AGE-SECRET-KEY-…",
                          text: $pastedRecipient, mono: true)
@@ -288,10 +331,12 @@ struct KeysView: View {
                     // Re-adding it keeps old backups decryptable — never mint a
                     // replacement over it.
                     Text("This phone still holds its secret key, but it isn't in your recipient list. Re-add it to keep using it (backups already encrypted to it stay recoverable).")
-                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                        .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                     GhostButton(title: "Re-add this phone's key", systemImage: "arrow.uturn.backward",
-                                tint: Theme.violet) {
-                        if !manager.reactivateIdentity() {
+                                tint: Theme.violetText) {
+                        if manager.reactivateIdentity() {
+                            engine.noteRecipientsChanged()
+                        } else {
                             errorText = "Could not re-add the phone's key."
                         }
                     }
@@ -301,11 +346,12 @@ struct KeysView: View {
                     }
                 } else {
                     Text("Creates an X25519 identity on-device, adds it to your recipients, and stores the secret in the iOS Keychain. Reveal it any time with Face ID to back it up.")
-                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                        .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                     GhostButton(title: "Generate & add this phone's key", systemImage: "sparkles",
-                                tint: Theme.violet) {
+                                tint: Theme.violetText) {
                         do {
                             let pair = try manager.generateIdentity()
+                            engine.noteRecipientsChanged()
                             generatedSecret = pair.secret
                             showSecret = false
                         } catch {

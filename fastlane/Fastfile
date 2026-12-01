@@ -1,0 +1,37 @@
+# Fastlane's only job here is uploading the listing text and screenshots. The
+# rest is in tools/release. Review details and the Apple key never go through
+# Fastlane's options or shared values, because it prints them. See RELEASING.md.
+ENV["FASTLANE_SKIP_UPDATE_CHECK"] = "1"
+opt_out_usage
+skip_docs
+default_platform(:ios)
+
+require_relative "../tools/release/lib/commands"
+require_relative "../tools/release/lib/guard"
+require_relative "../tools/release/lib/fastlane_support"
+
+platform :ios do
+  # Runs a release command that uploads through Fastlane.
+  private_lane :run_command do |options|
+    context = Release::Context.new(root: File.expand_path("..", __dir__))
+    worked = Release.guard(context) do
+      uploader = lambda do |key, settings|
+        Release::FastlaneSupport.sign_in(key)
+        upload_to_app_store(**settings)
+      end
+      options[:command].new(context, uploader: uploader).run(**options.fetch(:arguments, {}))
+    end
+    UI.user_error!("Stopped. The reason is above.") unless worked
+  end
+
+  desc "Upload the listing text and screenshots. No build, no submission (Jeff only)"
+  lane :listing do
+    run_command(command: Release::UploadListing)
+  end
+
+  desc "Prepare an App Store version. Never submits (Jeff only)"
+  lane :store do |options|
+    version = options[:version].to_s
+    run_command(command: Release::PrepareStore, arguments: { version: version.empty? ? nil : version })
+  end
+end

@@ -2,10 +2,10 @@ import SwiftUI
 
 struct SettingsView: View {
     @EnvironmentObject var engine: BackupEngine
+    @Environment(\.dynamicTypeSize) private var typeSize
     // Observe directly so the recipient count refreshes the moment a key is
     // added/removed (SettingsView otherwise only observes `engine`).
     @ObservedObject private var keyManager = AgeKeyManager.shared
-    @ObservedObject private var premium = PremiumStore.shared
     /// Identifiable wrapper so the viewer sheet is item-driven — presenting via
     /// a separate Bool raced the @State script and could show an empty sheet
     /// (grey screen) when the closure evaluated before the script landed.
@@ -46,24 +46,28 @@ struct SettingsView: View {
     /// (Secret reveal and restore-script export still prompt separately —
     /// those EXPORT secrets rather than merely changing settings.)
     private var lockedView: some View {
+        FittingScrollView { lockedContent }
+            .background(Theme.canvas.ignoresSafeArea())
+            .task { await unlockSettings() }   // prompt immediately on entering the tab
+    }
+
+    private var lockedContent: some View {
         VStack(spacing: 14) {
             Spacer()
             Image(systemName: "lock.shield.fill")
-                .font(.system(size: 54)).foregroundStyle(Theme.teal)
+                .font(Theme.text(54)).foregroundStyle(Theme.teal)
+                .accessibilityHidden(true)
             Text("Settings locked")
                 .font(Theme.rounded(22, weight: .bold)).foregroundStyle(Theme.textPrimary)
             Text("Keys, storage, and recovery settings are protected so no one can quietly redirect your backups or add their own key.")
-                .font(.system(size: 14)).foregroundStyle(Theme.textSecondary)
+                .font(Theme.text(14)).foregroundStyle(Theme.textSecondary)
                 .multilineTextAlignment(.center).padding(.horizontal, 28)
             PrimaryButton(title: "Unlock", systemImage: "faceid") {
                 Task { await unlockSettings() }
             }
-            .padding(.horizontal, 60).padding(.top, 8)
+            .padding(.horizontal, typeSize.isAccessibilitySize ? 16 : 60).padding(.top, 8)
             Spacer()
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Theme.canvas.ignoresSafeArea())
-        .task { await unlockSettings() }   // prompt immediately on entering the tab
     }
 
     private func unlockSettings() async {
@@ -117,17 +121,18 @@ struct SettingsView: View {
                         // The ambiguous state: toggle on, nothing visible.
                         if engine.settings.includeHidden && engine.hiddenItemCount == 0 {
                             Text("iOS is currently showing SnapSiphon no hidden items — either your Hidden album is empty, or its Face ID lock is on (apps can't tell which).")
-                                .font(.system(size: 12)).foregroundStyle(.orange)
+                                .font(Theme.text(12)).foregroundStyle(.orange)
                         }
                         Divider().overlay(Theme.hairline)
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack {
+                            AdaptiveStack {
                                 Text("Back up from")
                                     .font(Theme.rounded(15, weight: .medium))
                                     .foregroundStyle(Theme.textPrimary)
-                                Spacer()
+                                    .accessibilityHidden(true)   // each control below names itself
+                                if !typeSize.isAccessibilitySize { Spacer() }
                                 if let cutoff = engine.settings.backupCutoff {
-                                    DatePicker("",
+                                    DatePicker("Back up from",
                                                selection: Binding(
                                                 get: { cutoff },
                                                 set: { engine.settings.backupCutoff = Calendar.current.startOfDay(for: $0) }),
@@ -139,9 +144,12 @@ struct SettingsView: View {
                                         engine.settings.backupCutoff = nil
                                     } label: {
                                         Image(systemName: "xmark.circle.fill")
-                                            .font(.system(size: 18))
+                                            .font(Theme.text(18))
                                             .foregroundStyle(Theme.textTertiary)
+                                            .iconTapTarget()
                                     }
+                                    .accessibilityLabel("Clear start date")
+                                    .accessibilityHint("Backs up everything, whatever its date")
                                 } else {
                                     Button {
                                         // Seeded far in the past, so setting a
@@ -154,12 +162,15 @@ struct SettingsView: View {
                                             .padding(.horizontal, 12).padding(.vertical, 6)
                                             .background(RoundedRectangle(cornerRadius: 8).fill(Theme.surfaceHi))
                                     }
+                                    .accessibilityLabel("Back up from")
+                                    .accessibilityValue("Everything")
+                                    .accessibilityHint("Sets a start date")
                                 }
                             }
                             Text(engine.settings.backupCutoff == nil
                                  ? "Will include all photos & videos."
                                  : "Will include only items taken or added after \(engine.settings.backupCutoff!.formatted(date: .abbreviated, time: .omitted)). Earlier items are also left out of the progress ring.")
-                                .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                                .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         }
                     }
 
@@ -174,7 +185,8 @@ struct SettingsView: View {
                         SliderRow(title: "Speed limit",
                                   subtitle: "Caps TOTAL upload throughput across all parallel lanes. 0 = unlimited.",
                                   value: $engine.settings.speedLimitMBps,
-                                  range: BackupSettings.speedRange, step: 1) {
+                                  range: BackupSettings.speedRange, step: 1,
+                                  spokenValue: { $0 == 0 ? "Unlimited" : "\(Int($0)) megabytes per second" }) {
                             $0 == 0 ? "∞" : String(format: "%.0f MB/s", $0)
                         }
                     }
@@ -201,7 +213,7 @@ struct SettingsView: View {
 
                     knobGroup("Deletions") {
                         Text("Photos you delete on-device are always recorded as deleted in the encrypted journal, so restores skip them (a disaster restore can still recover un-purged ones with --all).")
-                            .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                            .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         Divider().overlay(Theme.hairline)
                         ToggleRow(title: "Purge deleted backups automatically",
                                   subtitle: "Garbage-collect on every sync: best-effort removal of deleted photos' blobs after the grace period. Off = blobs are kept forever (marked only). Needs a key with delete permission — pointless on append-only buckets until retention expires.",
@@ -240,7 +252,8 @@ struct SettingsView: View {
                                             engine.settings.deleteGraceDays = proposed
                                         }
                                     }),
-                                  range: 7...180, step: 1) { "\(Int($0))d" }
+                                  range: 7...180, step: 1,
+                                  spokenValue: { "\(Int($0)) days" }) { "\(Int($0))d" }
                         .alert("Shorten the purge grace period?",
                                isPresented: $showGraceReductionConfirm) {
                             Button("Shorten", role: .destructive) {
@@ -258,9 +271,10 @@ struct SettingsView: View {
                         if engine.settings.propagateDeletes {
                             HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: "info.circle.fill")
-                                    .foregroundStyle(Theme.teal).font(.system(size: 13))
+                                    .foregroundStyle(Theme.teal).font(Theme.text(13))
+                                    .accessibilityHidden(true)
                                 Text("Blobs are freed only after the grace period AND once Object Lock retention expires, whichever is longer. Photos that reappear are un-marked automatically. A purge is journaled too, so restores know the blob is gone.")
-                                    .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                                    .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                             }
                             .padding(10)
                             .background(RoundedRectangle(cornerRadius: 10).fill(Theme.teal.opacity(0.10)))
@@ -270,11 +284,11 @@ struct SettingsView: View {
                             Task { await engine.garbageCollectNow() }
                         } label: {
                             HStack {
-                                Image(systemName: "trash.slash")
+                                Image(systemName: "trash.slash").accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Clean up now").font(Theme.rounded(16, weight: .medium))
                                     Text("One-off garbage collection: free blobs of deleted photos past the grace period, even with automatic purging off. The deletion tombstone already exists; physical absence is confirmed before the final purge record is committed. Interrupted cleanup is reconciled on the next run.")
-                                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                                        .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                                 }
                                 Spacer()
                             }
@@ -283,32 +297,29 @@ struct SettingsView: View {
                         }
                         .disabled(!engine.isConfigured || engine.phase.isActive)
                         if let status = engine.gcStatus {
-                            Text(status)
-                                .font(Theme.mono(12))
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .foregroundStyle(status.hasPrefix("✓") ? .green
-                                                 : status.hasPrefix("✗") ? .red : Theme.textSecondary)
+                            StatusLine(status)
                         }
                     }
 
                     knobGroup("Repository") {
                         Text("Every change is committed to an append-only encrypted journal in the bucket — the journal, not this phone, is the source of truth. Checkpoints compact the history into a fresh snapshot; old generations stay untouched (append-only friendly).")
-                            .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                            .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         Divider().overlay(Theme.hairline)
                         SliderRow(title: "Journal every",
                                   subtitle: "Commit a journal after this many uncommitted changes mid-run (one always lands at the end of a run). Lower = a crash loses less bookkeeping; higher = fewer requests on metered storage.",
                                   value: Binding(
                                     get: { Double(engine.settings.journalFlushEvery) },
                                     set: { engine.settings.journalEvery = Int($0) }),
-                                  range: BackupSettings.journalEveryRange, step: 5) { "\(Int($0))" }
+                                  range: BackupSettings.journalEveryRange, step: 5,
+                                  spokenValue: { "\(Int($0)) changes" }) { "\(Int($0))" }
                         Divider().overlay(Theme.hairline)
                         SliderRow(title: "Checkpoint every",
                                   subtitle: "Roll a fresh generation (full snapshot) after this many journals. Lower = faster restores and attach; higher = fewer, larger checkpoint uploads.",
                                   value: Binding(
                                     get: { Double(engine.settings.checkpointEveryJournals) },
                                     set: { engine.settings.checkpointEvery = Int($0) }),
-                                  range: BackupSettings.checkpointEveryRange, step: 5) { "\(Int($0)) jrnl" }
+                                  range: BackupSettings.checkpointEveryRange, step: 5,
+                                  spokenValue: { "\(Int($0)) journals" }) { "\(Int($0)) jrnl" }
                         Divider().overlay(Theme.hairline)
                         Button {
                             Task {
@@ -321,13 +332,13 @@ struct SettingsView: View {
                                 if compacting {
                                     ProgressView().tint(Theme.teal)
                                 } else {
-                                    Image(systemName: "archivebox")
+                                    Image(systemName: "archivebox").accessibilityHidden(true)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(compacting ? "Writing checkpoint…" : "Write checkpoint now")
                                         .font(Theme.rounded(16, weight: .medium))
                                     Text("Commit pending changes and start a fresh generation (a full snapshot). Restores get faster; nothing is deleted.")
-                                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                                        .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                                 }
                                 Spacer()
                             }
@@ -336,12 +347,7 @@ struct SettingsView: View {
                         }
                         .disabled(!engine.isConfigured || engine.phase.isActive || compacting)
                         if let status = engine.checkpointStatus {
-                            Text(status)
-                                .font(Theme.mono(12))
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .foregroundStyle(status.hasPrefix("✓") ? .green
-                                                 : status.hasPrefix("✗") ? .red : Theme.textSecondary)
+                            StatusLine(status)
                         }
                         Divider().overlay(Theme.hairline)
                         Button { showReloadConfirm = true } label: {
@@ -349,13 +355,13 @@ struct SettingsView: View {
                                 if reloadingIndex {
                                     ProgressView().tint(Theme.teal)
                                 } else {
-                                    Image(systemName: "arrow.triangle.2.circlepath.doc.on.clipboard")
+                                    Image(systemName: "arrow.triangle.2.circlepath.doc.on.clipboard").accessibilityHidden(true)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(reloadingIndex ? "Reloading…" : "Reload index from repository")
                                         .font(Theme.rounded(16, weight: .medium))
                                     Text("Rebuild the local cache from the bucket's newest checkpoint + journals (chain-verified). Use after a reinstall or if the cache is suspect. Requires this phone's key.")
-                                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                                        .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                                 }
                                 Spacer()
                             }
@@ -376,12 +382,7 @@ struct SettingsView: View {
                             Text("The local cache is replaced by what the repository says. Nothing in the bucket changes. Photos on this phone that were never journaled will re-queue on the next scan.")
                         }
                         if let status = engine.attachStatus {
-                            Text(status)
-                                .font(Theme.mono(12))
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .foregroundStyle(status.hasPrefix("✓") ? .green
-                                                 : status.hasPrefix("✗") ? .red : Theme.textSecondary)
+                            StatusLine(status)
                         }
                     }
 
@@ -393,13 +394,13 @@ struct SettingsView: View {
                                 if engine.verifying {
                                     ProgressView().tint(Theme.teal)
                                 } else {
-                                    Image(systemName: "checkmark.shield")
+                                    Image(systemName: "checkmark.shield").accessibilityHidden(true)
                                 }
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(engine.verifying ? "Verifying…" : "Verify all backups")
                                         .font(Theme.rounded(16, weight: .medium))
-                                    Text("Egress-free: lists the bucket's blobs and checks every backed-up item exists with the expected size. Anything missing or wrong-sized is re-queued.")
-                                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                                    Text("Egress-free: lists the bucket's blobs and checks every backed-up item exists with the expected size. Anything missing or wrong-sized is repaired by the next backup. If storage won't allow a bad copy to be replaced, a good one is added under a new name.")
+                                        .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                                 }
                                 Spacer()
                             }
@@ -410,23 +411,18 @@ struct SettingsView: View {
                         if engine.verifying {
                             verificationProgressCard
                         } else if let status = engine.verifyStatus {
-                            Text(status)
-                                .font(Theme.mono(12))
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .foregroundStyle(status.hasPrefix("✓") ? .green
-                                                 : status.hasPrefix("✗") ? .red : Theme.textSecondary)
+                            StatusLine(status)
                         }
                     }
 
                     knobGroup("Disaster recovery") {
                         Button { showRestoreScriptWarning = true } label: {
                             HStack {
-                                Image(systemName: "cross.case.fill")
+                                Image(systemName: "cross.case.fill").accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Restore script").font(Theme.rounded(16, weight: .medium))
-                                    Text("A single Python file with your bucket credentials\(keyManager.hasIdentity ? " and age secret" : "") baked in — run it on a laptop to rebuild the whole archive. Face ID, then review & copy.")
-                                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                                    Text("A single Python file with your bucket credentials\(keyManager.hasIdentity ? " and age secret" : "") baked in — run it on any computer to get your photos back. It needs no app, so you're never locked in. Face ID, then review & copy.")
+                                        .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                                 }
                                 Spacer()
                             }
@@ -437,36 +433,25 @@ struct SettingsView: View {
                     }
 
                     knobGroup("Automation") {
-                        if premium.isUnlocked {
-                            ToggleRow(title: "Back up in the background",
-                                      subtitle: "iOS grants short windows (usually overnight, charging, on Wi-Fi) to upload new photos while the app is closed. Best-effort by design.",
-                                      isOn: $engine.settings.backgroundBackup)
-                        } else {
-                            premiumUpsell
-                        }
-                        Divider().overlay(Theme.hairline)
                         SliderRow(title: "Remind me",
                                   subtitle: "Notify if no backup has run for this many days. Tapping the notification opens the app (pairs well with auto back up).",
                                   value: Binding(
                                     get: { Double(engine.settings.reminderDays) },
                                     set: { engine.settings.reminderDays = Int($0) }),
-                                  range: 0...14, step: 1) { $0 == 0 ? "Off" : "\(Int($0))d" }
+                                  range: 0...14, step: 1,
+                                  spokenValue: { $0 == 0 ? "Off" : "After \(Int($0)) day\($0 == 1 ? "" : "s")" }) { $0 == 0 ? "Off" : "\(Int($0))d" }
                             .onChange(of: engine.settings.reminderDays) { _, _ in
                                 engine.rescheduleReminder()
                             }
                         Divider().overlay(Theme.hairline)
                         ToggleRow(title: "Auto back up on open",
-                                  subtitle: "Start a backup when the app opens, if the last run finished more than 30 minutes ago.",
+                                  subtitle: "Start a backup when the app opens, if the last run finished more than 30 minutes ago. Backups run while the app is open.",
                                   isOn: $engine.settings.autoStartOnLaunch)
                         Divider().overlay(Theme.hairline)
-                        Text("Scans are incremental (only what's newer than the last scan) and self-healing: if the library ever holds more items than the index knows about — an old import, an iCloud backfill — the next scan automatically re-checks everything.")
-                            .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                        Text("Every scan checks your whole library, so old imports, iCloud backfills and changed filters are always picked up. It reads only basic details, so it stays quick.")
+                            .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         if let status = engine.scanStatus, engine.phase != .scanning {
-                            Text(status)
-                                .font(Theme.mono(12))
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .foregroundStyle(.green)
+                            StatusLine(status)
                         }
                     }
 
@@ -476,8 +461,9 @@ struct SettingsView: View {
                             showResetIndexConfirm = true
                         } label: {
                             HStack {
-                                Image(systemName: "trash")
+                                Image(systemName: "trash").accessibilityHidden(true)
                                 Text("Reset local index").font(Theme.rounded(16, weight: .medium))
+                                    .multilineTextAlignment(.leading)
                                 Spacer()
                             }
                             .foregroundStyle(.red)
@@ -497,11 +483,7 @@ struct SettingsView: View {
                             Text("This clears only the cache on this phone. The next backup will inspect the repository again and may ask you to reload its index.")
                         }
                         if let status = resetIndexStatus {
-                            Text(status)
-                                .font(Theme.mono(12))
-                                .multilineTextAlignment(.leading)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .foregroundStyle(status.hasPrefix("✓") ? .green : .red)
+                            StatusLine(status)
                         }
                     }
 
@@ -518,6 +500,11 @@ struct SettingsView: View {
             // Keep the Hidden-album count fresh (it can change any time the
             // user flips the iOS Face ID lock).
             .task { await engine.refreshLibraryCounts() }
+            .announcesOutcome(engine.verifyStatus)
+            .announcesOutcome(engine.gcStatus)
+            .announcesOutcome(engine.checkpointStatus)
+            .announcesOutcome(engine.attachStatus)
+            .announcesOutcome(resetIndexStatus)
             .alert("Restore script", isPresented: $showRestoreScriptWarning) {
                 Button("Cancel", role: .cancel) {}
                 Button("Without secrets") {
@@ -536,7 +523,7 @@ struct SettingsView: View {
                     }
                 }
             } message: {
-                Text("A single Python file that rebuilds your whole archive on a laptop.\n\n“With secrets baked in” includes your bucket secret key\(keyManager.hasIdentity ? " AND this phone's age secret" : "") in plaintext — one file that just works; store it like a password (Face ID required).\n\n“Without secrets” embeds only the bucket settings; the script shows them at launch and prompts for the two secrets — safe to keep anywhere you'd keep the bucket name.")
+                Text("A single Python file that rebuilds your whole archive on any computer, without SnapSiphon.\n\n“With secrets baked in” includes your bucket secret key\(keyManager.hasIdentity ? " AND this phone's age secret" : "") in plaintext — one file that just works; store it like a password (Face ID required).\n\n“Without secrets” embeds only the bucket settings; the script shows them at launch and prompts for the two secrets — safe to keep anywhere you'd keep the bucket name.")
             }
             .sheet(item: $restoreScript) { doc in
                 RestoreScriptViewer(script: doc.text)
@@ -544,48 +531,7 @@ struct SettingsView: View {
     }
 
     /// "SnapSiphon v0.2.1 (202607221530 · abc1234) · …" — version/build/hash are
-    /// injected by scripts/release.sh; dev builds show v0.0.0 (1 · dev).
-    /// Premium unlock row shown in place of the background-backup toggle.
-    private var premiumUpsell: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                Image(systemName: "lock.fill").foregroundStyle(.orange)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Back up in the background").font(Theme.rounded(16, weight: .medium))
-                        .foregroundStyle(Theme.textPrimary)
-                    Text("Uploads new photos overnight while the app is closed — a one-time \(premium.displayPrice) upgrade. Everything else is free forever.")
-                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
-                }
-            }
-            HStack(spacing: 10) {
-                Button {
-                    Task {
-                        await premium.purchase()
-                        if premium.isUnlocked { engine.scheduleBackgroundBackup() }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if premium.purchasing { ProgressView().tint(.black) }
-                        Text(premium.purchasing ? "Purchasing…" : "Unlock · \(premium.displayPrice)")
-                            .font(Theme.rounded(14, weight: .semibold))
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 9)
-                    .foregroundStyle(.black)
-                    .background(Capsule().fill(Theme.teal))
-                }
-                .disabled(premium.purchasing)
-                Button {
-                    Task { await premium.restore() }
-                } label: {
-                    Text("Restore").font(Theme.rounded(14, weight: .medium)).foregroundStyle(Theme.teal)
-                }
-            }
-            if let err = premium.lastError {
-                Text(err).font(Theme.mono(11)).foregroundStyle(.red)
-            }
-        }
-    }
-
+    /// injected by tools/release; dev builds show v0.0.0 (1 · dev).
     static let versionFooter: String = {
         let info = Bundle.main
         let v = info.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "?"
@@ -623,43 +569,18 @@ struct SettingsView: View {
     private var setupLinks: some View {
         VStack(spacing: 12) {
             NavigationLink { KeysView() } label: {
-                setupRow(icon: "key.fill",
+                SetupRow(icon: "key.fill",
                          title: "Encryption key",
                          subtitle: keySubtitle,
                          ok: keyManager.isConfigured,
                          warning: keyWarning)
             }
             NavigationLink { StorageSetupView() } label: {
-                setupRow(icon: "externaldrive.connected.to.line.below.fill",
+                SetupRow(icon: "externaldrive.connected.to.line.below.fill",
                          title: "Storage bucket",
                          subtitle: engine.s3Config.isComplete ? "\(engine.s3Config.bucket) @ \(engine.s3Config.endpoint)" : "Not set",
                          ok: engine.s3Config.isComplete && S3CredentialStore.hasCredentials,
                          warning: storageWarning)
-            }
-        }
-    }
-
-    private func setupRow(icon: String, title: String, subtitle: String, ok: Bool,
-                          warning: String? = nil) -> some View {
-        Card {
-            HStack(spacing: 14) {
-                Image(systemName: icon)
-                    .font(.system(size: 18)).foregroundStyle(Theme.teal)
-                    .frame(width: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title).font(Theme.rounded(16, weight: .semibold)).foregroundStyle(Theme.textPrimary)
-                    Text(subtitle).font(.system(size: 13)).foregroundStyle(Theme.textSecondary)
-                        .lineLimit(1)
-                    if let warning {
-                        Text(warning).font(.system(size: 12)).foregroundStyle(.orange)
-                            .multilineTextAlignment(.leading)
-                    }
-                }
-                Spacer()
-                Image(systemName: warning != nil ? "exclamationmark.triangle.fill"
-                                                 : ok ? "checkmark.circle.fill" : "circle.dashed")
-                    .foregroundStyle(warning != nil ? .orange : ok ? .green : Theme.textTertiary)
-                Image(systemName: "chevron.right").font(.system(size: 13)).foregroundStyle(Theme.textTertiary)
             }
         }
     }
@@ -691,12 +612,13 @@ struct SettingsView: View {
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 10).fill(Theme.teal.opacity(0.08)))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 
     private func knobGroup<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(title.uppercased()).font(Theme.mono(11, weight: .medium)).tracking(1.5)
-                .foregroundStyle(Theme.teal)
+            GroupCaption(title)
             Card {
                 VStack(alignment: .leading, spacing: 14) { content() }
             }

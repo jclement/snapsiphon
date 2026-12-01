@@ -1,91 +1,6 @@
 import XCTest
 @testable import SnapSiphon
 
-/// An in-memory bucket that, like nanos3 with its append-only flag, refuses
-/// any PUT to an existing key.
-private final class FakeBucket: URLProtocol {
-    struct State {
-        var objects: [String: Data] = [:]
-        var refusal = 403
-        var allowOverwrite = false
-        /// Number of PUTs that commit, then lose their response.
-        var loseResponses = 0
-        /// Refuse every PUT without storing it (bad permissions, quota).
-        var denyAll = false
-        var failReads = false
-        var accepted: [String] = []
-        var refused: [String] = []
-        /// Delay before a HEAD answers, to hold a race window open.
-        var headDelay: TimeInterval = 0
-    }
-    private static let lock = NSLock()
-    private static var state = State()
-
-    static func reset() { lock.withLock { state = State() } }
-    static func with<T>(_ body: (inout State) -> T) -> T { lock.withLock { body(&state) } }
-
-    override class func canInit(with request: URLRequest) -> Bool { true }
-    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
-    override func stopLoading() {}
-
-    override func startLoading() {
-        let key = request.url!.path
-        switch request.httpMethod {
-        case "PUT":
-            let body = Self.readBody(request)
-            enum Outcome { case ok, lost, refused(Int) }
-            let outcome: Outcome = Self.with { s in
-                if s.denyAll || (s.objects[key] != nil && !s.allowOverwrite) {
-                    s.refused.append(key)
-                    return .refused(s.refusal)
-                }
-                s.objects[key] = body
-                s.accepted.append(key)
-                if s.loseResponses > 0 {
-                    s.loseResponses -= 1
-                    return .lost
-                }
-                return .ok
-            }
-            switch outcome {
-            case .ok: respond(200)
-            case .lost: client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
-            case .refused(let code): respond(code, Data("<Error><Code>ObjectImmutable</Code></Error>".utf8))
-            }
-        case "HEAD":
-            let (object, delay) = Self.with { ($0.objects[key], $0.headDelay) }
-            if delay > 0 { Thread.sleep(forTimeInterval: delay) }
-            respond(object == nil ? 404 : 200, length: object?.count)
-        default:
-            let (object, fail) = Self.with { ($0.objects[key], $0.failReads) }
-            if fail { respond(403) } else { respond(object == nil ? 404 : 200, object ?? Data()) }
-        }
-    }
-
-    private func respond(_ code: Int, _ data: Data = Data(), length: Int? = nil) {
-        let headers = ["Content-Length": String(length ?? data.count)]
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(
-            url: request.url!, statusCode: code, httpVersion: "HTTP/1.1", headerFields: headers)!,
-                            cacheStoragePolicy: .notAllowed)
-        if !data.isEmpty { client?.urlProtocol(self, didLoad: data) }
-        client?.urlProtocolDidFinishLoading(self)
-    }
-
-    private static func readBody(_ request: URLRequest) -> Data {
-        if let body = request.httpBody { return body }
-        guard let stream = request.httpBodyStream else { return Data() }
-        stream.open()
-        defer { stream.close() }
-        var data = Data()
-        var buffer = [UInt8](repeating: 0, count: 65_536)
-        while true {
-            let n = stream.read(&buffer, maxLength: buffer.count)
-            if n <= 0 { return data }
-            data.append(buffer, count: n)
-        }
-    }
-}
-
 final class AppendOnlyStorageTests: XCTestCase {
     private let identity = Age.Identity()
     private let salt = String(repeating: "ab", count: 32)
@@ -102,17 +17,7 @@ final class AppendOnlyStorageTests: XCTestCase {
         photo = dir.appendingPathComponent("photo.jpg")
         try content.write(to: photo)
 
-        let session = URLSessionConfiguration.ephemeral
-        session.protocolClasses = [FakeBucket.self]
-        var config = S3Config()
-        config.endpoint = "s3.example.com"
-        config.region = "us-east-1"
-        config.bucket = "photos"
-        config.prefix = "p"
-        config.pathStyle = true
-        client = S3Client(config: config,
-                          credentials: S3Credentials(accessKeyID: "id", secretAccessKey: "secret"),
-                          session: URLSession(configuration: session))
+        client = FakeBucket.client()
     }
 
     override func tearDownWithError() throws {
@@ -133,7 +38,7 @@ final class AppendOnlyStorageTests: XCTestCase {
     private func blobStore(withIdentity: Bool = true) -> BlobStore {
         BlobStore(client: client, recipients: [identity.recipient],
                   identity: withIdentity ? identity : nil,
-                  tempDir: dir, saltHex: salt, shardedLayout: true)
+                  work: WorkFolders(emptying: dir.appendingPathComponent("work")), saltHex: salt, shardedLayout: true)
     }
 
     private func record(uuid: String = "", plaintextHash: String? = nil) -> AssetRecord {

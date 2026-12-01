@@ -11,7 +11,7 @@ struct ActivityView: View {
 
                     Card {
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack {
+                            AdaptiveStack {
                                 metric("\(Format.count(engine.sessionUploaded))", "this session")
                                 Spacer()
                                 metric(Format.bytes(engine.sessionBytes), "encrypted")
@@ -41,17 +41,22 @@ struct ActivityView: View {
                 .minimumScaleFactor(0.6).lineLimit(1)
             Text(label.uppercased()).font(Theme.mono(9)).tracking(1).foregroundStyle(Theme.textSecondary)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(value == "—" ? "Not available" : value)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 
     private var emptyState: some View {
         Card(padding: 28) {
             VStack(spacing: 10) {
                 Image(systemName: "waveform.path.ecg")
-                    .font(.system(size: 34)).foregroundStyle(Theme.textTertiary)
+                    .font(Theme.text(34)).foregroundStyle(Theme.textTertiary)
+                    .accessibilityHidden(true)
                 Text("No activity yet").font(Theme.rounded(17, weight: .semibold))
                     .foregroundStyle(Theme.textSecondary)
                 Text("Runs and errors will show up here as they happen.")
-                    .font(.system(size: 13)).foregroundStyle(Theme.textTertiary)
+                    .font(Theme.text(13)).foregroundStyle(Theme.textTertiary)
                     .multilineTextAlignment(.center)
             }
             .frame(maxWidth: .infinity)
@@ -64,12 +69,12 @@ struct ActivityView: View {
                 ForEach(engine.log) { entry in
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: icon(entry.kind))
-                            .font(.system(size: 12, weight: .bold))
+                            .font(Theme.text(12, weight: .bold))
                             .foregroundStyle(color(entry.kind))
-                            .frame(width: 16)
+                            .frame(minWidth: 16)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.message)
-                                .font(.system(size: 13)).foregroundStyle(Theme.textPrimary)
+                                .font(Theme.text(13)).foregroundStyle(Theme.textPrimary)
                                 .fixedSize(horizontal: false, vertical: true)
                             Text(entry.date, style: .time)
                                 .font(Theme.mono(10)).foregroundStyle(Theme.textTertiary)
@@ -77,6 +82,10 @@ struct ActivityView: View {
                         Spacer(minLength: 0)
                     }
                     .padding(.vertical, 8)
+                    // One element per entry. The kind is otherwise shown only by icon and colour.
+                    .accessibilityElement(children: .ignore)
+                    .accessibilityLabel("\(kindName(entry.kind)): \(Format.spokenStatus(entry.message))")
+                    .accessibilityValue(entry.date.formatted(date: .omitted, time: .shortened))
                     if entry.id != engine.log.last?.id {
                         Divider().overlay(Theme.hairline)
                     }
@@ -91,6 +100,15 @@ struct ActivityView: View {
         case .success: return "checkmark.circle.fill"
         case .warning: return "exclamationmark.triangle.fill"
         case .error: return "xmark.octagon.fill"
+        }
+    }
+
+    private func kindName(_ kind: BackupEngine.LogEntry.Kind) -> String {
+        switch kind {
+        case .info: return "Info"
+        case .success: return "Success"
+        case .warning: return "Warning"
+        case .error: return "Error"
         }
     }
 

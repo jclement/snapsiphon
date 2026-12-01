@@ -1,7 +1,6 @@
 import Foundation
 import SwiftUI
 import UIKit
-import CryptoKit
 import BackgroundTasks
 @preconcurrency import UserNotifications
 
@@ -100,7 +99,9 @@ final class BackupEngine: ObservableObject {
 
     /// True while showing seeded demo data (DEBUG screenshot mode); suppresses
     /// the real index from overwriting the fake numbers.
-    private var demoMode = false
+    private let demoMode = DemoMode.isActive
+    /// Demo data for the first-run screen, before anything is configured.
+    private var demoUnconfigured = false
     /// Non-nil while the run loop is parked on a closed condition gate
     /// (no Wi-Fi, low battery, offline). The dashboard surfaces it.
     @Published private(set) var waitingReason: String?
@@ -112,7 +113,9 @@ final class BackupEngine: ObservableObject {
     // MARK: Configuration (observed by settings screens)
     @Published var settings: BackupSettings {
         didSet {
-            settings.save()
+            // Demo settings live in memory only, so a demo run on a phone
+            // can't overwrite the real ones.
+            if !demoMode { settings.save() }
             // Any change to what's in scope moves the dashboard's denominators
             // (the library totals honour every filter) — refresh them right
             // away so "ready to back up" never lags the switch. Scans need no
@@ -129,14 +132,14 @@ final class BackupEngine: ObservableObject {
             updateIdleTimer()   // honour mid-run toggling of Keep screen on
         }
     }
-    @Published var s3Config: S3Config { didSet { s3Config.save() } }
+    @Published var s3Config: S3Config { didSet { if !demoMode { s3Config.save() } } }
 
     let keyManager = AgeKeyManager.shared
     let conditions = ConditionsMonitor()
     private let photos = PhotoLibrary()
     private var index: BackupIndex?
     private var runTask: Task<Void, Never>?
-    /// Whole-pipeline task (scan → adopt → run) for reentrancy + BG expiry cancel.
+    /// Whole-pipeline task (scan → adopt → run) for reentrancy.
     private var pipelineTask: Task<Void, Never>?
     /// Monotonic run counter so a stale (paused, still-draining) run's cleanup
     /// can never clobber the state of a newer run.
@@ -154,28 +157,28 @@ final class BackupEngine: ObservableObject {
     /// finished so a journal can never follow its blobs to a new destination.
     private var postRunTask: Task<Void, Never>?
     private var meter = ThroughputMeter()
-    private let tempDir: URL
+    private let work: WorkFolders
+    /// Files put back in the queue because the phone locked, which this run
+    /// may try again once it's unlocked.
+    private var postponedByLock = Set<String>()
+    /// False while the phone is locked, when plaintext work files (see
+    /// `WorkFolders`) can't be used.
+    private var canUsePlaintext: Bool { UIApplication.shared.isProtectedDataAvailable }
 
     init() {
         self.settings = BackupSettings.load()
         self.s3Config = S3Config.load()
-        self.tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("snapsiphon-work", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        try? FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.complete],
-            ofItemAtPath: tempDir.path)
-        // Sweep temp leftovers from a previous crash/kill so they can't
-        // accumulate and eat disk (each dead run could strand up to
-        // 2×parallelism part-written files here).
-        if let leftovers = try? FileManager.default.contentsOfDirectory(at: tempDir, includingPropertiesForKeys: nil) {
-            for f in leftovers { try? FileManager.default.removeItem(at: f) }
-        }
+        // Emptying it stops leftovers from a crash or kill building up (each
+        // dead run could strand up to 2×parallelism part-written files).
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("snapsiphon-work", isDirectory: true)
+        self.work = WorkFolders(emptying: root)
         openIndex()
         refreshCounts()
         // Retired: scans no longer keep an incremental high-water mark.
         UserDefaults.standard.removeObject(forKey: "SnapSiphon.scanMark.v1")
-        #if DEBUG
-        if let mode = ProcessInfo.processInfo.environment["SNAPSIPHON_DEMO"] { seedDemoState(mode) }
+        #if DEBUG && targetEnvironment(simulator)
+        if let mode = DemoMode.mode { seedDemoState(mode) }
         #endif
         // First run: mint this phone's own key by default so backups can start
         // right away and the restore script is turnkey. Never touches an
@@ -192,67 +195,99 @@ final class BackupEngine: ObservableObject {
                 appendLog("Generated this phone's encryption key. Reveal & back it up in Settings → Encryption key (requires Face ID).", .info)
             }
         }
-        registerBackgroundTask()
+        if !demoMode { Self.cancelOldBackgroundTasks() }
         rescheduleReminder(force: false)
         PewPew.shared.enabled = settings.pewPew
     }
 
-    #if DEBUG
-    /// Populate the app with rich fake data for screenshots / design iteration.
-    /// Gated behind DEBUG + the SNAPSIPHON_DEMO env var, so it never ships.
+    #if DEBUG && targetEnvironment(simulator)
+    /// Fills the app with made-up data for screenshots and design work. Only
+    /// DEBUG simulator builds include it, so it can't run on a phone. Modes: "ready",
+    /// "uploading", "complete" and "setup" (not configured yet).
     private func seedDemoState(_ mode: String) {
-        demoMode = true   // makes isConfigured true without writing to Keychain/UserDefaults
+        // demoMode blocks real counts and, except in "setup", makes isConfigured true.
+        demoUnconfigured = mode == "setup"
         settingsUnlocked = true
+        guard !demoUnconfigured else { return }
+        s3Config = DemoMode.storage   // not saved in demo mode
+        DemoMode.seedSimulator(keyManager)
 
-        var c = BackupIndex.Counts()
-        c.total = 12_843
-        c.uploaded = 8_642
-        c.pending = 4_197
-        c.failed = mode == "ready" ? 0 : 4
-        c.uploadedBytes = 71_400_000_000     // ~71 GB
-        c.totalBytes = c.uploadedBytes
-        counts = c
+        // Match what's backed up to the data below. Change only these options:
+        // launch reschedules the backup reminder from the others.
+        var demoSettings = settings
+        demoSettings.includePhotos = true
+        demoSettings.includeVideos = true
+        demoSettings.favoritesOnly = false
+        demoSettings.backupLivePhotoMovies = true
+        demoSettings.backupHiddenPhotos = false
+        demoSettings.backupCutoff = nil
+        settings = demoSettings
+
+        // Everything else is worked out from these, so the screens always agree.
+        let complete = mode == "complete"
         libraryVisiblePhotos = 10_528
         libraryVisibleVideos = 1_742
-        uploadedPhotos = 7_986
-        uploadedVideos = 656
-        storedPhotoBytes = 27_800_000_000    // ~28 GB photos
-        storedVideoBytes = 43_600_000_000    // ~44 GB videos
+        let allClips = 1_212
         storedSegments = {
             var s = BackupIndex.StoredSegments()
-            s.photoBytes = 24_100_000_000;  s.photoCount = 7_612
-            s.hiddenPhotoBytes = 2_400_000_000; s.hiddenPhotoCount = 374
-            s.videoBytes = 40_200_000_000;  s.videoCount = 611
-            s.hiddenVideoBytes = 3_400_000_000; s.hiddenVideoCount = 45
-            s.clipBytes = 1_300_000_000;    s.clipCount = 902
-            s.remainingPhotos = 3_054; s.remainingVideos = 1_147
-            s.remainingHiddenPhotos = 138; s.remainingClips = 764
+            s.photoCount = complete ? libraryVisiblePhotos : 7_986
+            s.videoCount = complete ? libraryVisibleVideos : 1_356
+            s.clipCount = complete ? allClips : 902
+            s.photoBytes = Int64(s.photoCount) * 3_300_000
+            s.videoBytes = Int64(s.videoCount) * 41_000_000
+            s.clipBytes = Int64(s.clipCount) * 3_900_000
+            s.remainingPhotos = libraryVisiblePhotos - s.photoCount
+            s.remainingVideos = libraryVisibleVideos - s.videoCount
+            s.remainingClips = allClips - s.clipCount
             return s
         }()
-        libraryHiddenPhotos = 512
-        libraryHiddenVideos = 61
-        hiddenItemCount = 573
-        lastBackupDate = Date().addingTimeInterval(-42)
+        let s = storedSegments
+        uploadedPhotos = s.photoCount
+        uploadedVideos = s.videoCount
+        storedPhotoBytes = s.photoBytes
+        storedVideoBytes = s.videoBytes + s.clipBytes
+        var c = BackupIndex.Counts()
+        c.uploaded = s.photoCount + s.videoCount + s.clipCount
+        c.pending = s.remainingPhotos + s.remainingVideos + s.remainingClips
+        c.total = c.uploaded + c.pending
+        c.uploadedBytes = storedPhotoBytes + storedVideoBytes
+        c.totalBytes = c.uploadedBytes
+        counts = c
+        lastBackupDate = Date().addingTimeInterval(complete ? -180 : -86_400)
+        sessionUploaded = 143
+        sessionBytes = 5_200_000_000
 
         if mode == "uploading" {
             phase = .running
             uploadLanes = [
-                UploadSlot(id: "1", filename: "IMG_4821.HEIC", progress: 0.62, byteSize: 4_200_000, kind: .photo, phase: .uploading),
-                UploadSlot(id: "2", filename: "IMG_4822.MOV", progress: 0.28, byteSize: 214_000_000, kind: .video, phase: .encrypting),
-                UploadSlot(id: "3", filename: "IMG_4823.MOV", progress: 0.11, byteSize: 2_100_000, kind: .clip, phase: .uploading),
+                UploadSlot(id: "1", filename: "IMG_0142.HEIC", progress: 0.62, byteSize: 4_200_000, kind: .photo, phase: .uploading),
+                UploadSlot(id: "2", filename: "IMG_0143.MOV", progress: 0.28, byteSize: 214_000_000, kind: .video, phase: .encrypting),
+                UploadSlot(id: "3", filename: "IMG_0144.MOV", progress: 0.81, byteSize: 3_900_000, kind: .clip, phase: .uploading),
             ]
-            sessionUploaded = 143
-            sessionBytes = 2_410_000_000
             bytesPerSecond = 8_600_000
             sessionStartedAt = Date().addingTimeInterval(-612)
+            lastBackupDate = Date()
         } else {
-            phase = .idle
+            phase = complete ? .finished : .idle
+        }
+
+        let events: [(secondsAgo: Double, message: String, kind: LogEntry.Kind)] = [
+            (180, "Verify: all \(Format.count(c.uploaded)) backups check out.", .success),
+            (420, "Journal 3/12 committed.", .info),
+            (660, "Uploaded IMG_0141.HEIC", .success),
+            (720, "Back on Wi-Fi. Backup resumed.", .info),
+            (900, "Waiting for Wi-Fi.", .warning),
+            (1_020, "Uploaded IMG_0140.MOV", .success),
+            (1_080, "Backup started.", .info),
+        ]
+        log = events.map {
+            LogEntry(date: Date().addingTimeInterval(-$0.secondsAgo), message: $0.message, kind: $0.kind)
         }
     }
     #endif
 
     var isConfigured: Bool {
-        if demoMode { return true }
+        if demoMode { return !demoUnconfigured }
         return keyManager.isConfigured && s3Config.isComplete && S3CredentialStore.hasCredentials
     }
 
@@ -265,7 +300,7 @@ final class BackupEngine: ObservableObject {
     /// destination must not commit mid-run.
     var isRunActive: Bool {
         phase.isActive || runTask != nil || pipelineTask != nil ||
-        drainingTask != nil || flushTask != nil || postRunTask != nil
+        drainingTask != nil || chainTask != nil || postRunTask != nil
     }
 
     /// Tombstones already past the grace period — what enabling automatic
@@ -285,9 +320,18 @@ final class BackupEngine: ObservableObject {
     /// read the index. (Existing photo BLOBS are not re-encrypted; the new
     /// key covers metadata and future uploads.)
     func noteRecipientsChanged() {
+        guard let index else { return }
+        // Saved first, so it still happens if this attempt fails, or if an
+        // older write (encrypted to the old keys) has to finish before it.
+        index.requireCheckpoint(forRecipients: RepositoryWriter.fingerprint(keyManager.recipients))
         guard repoGeneration != nil else { return }
         appendLog("Recipient list changed — writing a fresh checkpoint so the new key can read the repository index. Existing photo blobs stay encrypted to the old key set; new uploads use the new one.", .info)
-        Task { await compactNow() }
+        Task {
+            await compactNow()
+            guard let destination = makeClient()?.config.destinationID,
+                  (try? index.needsCheckpoint(for: destination)) != false else { return }
+            appendLog("The new checkpoint isn't confirmed yet, so a newly added key can't read the repository index. Every backup will try again until it's written.", .warning)
+        }
     }
 
     /// Not-yet-uploaded counts per type (library total minus what the index has
@@ -322,62 +366,23 @@ final class BackupEngine: ObservableObject {
     /// empty — we can only account for what we can see).
     var hiddenCounted: Bool { settings.includeHidden && hiddenItemCount > 0 }
 
-    // MARK: Background backup (BGProcessingTask)
+    // MARK: Retired background backup
 
-    nonisolated static let bgTaskID = "ca.straybits.snapsiphon.backup"
+    static let cancelledBackgroundTasksKey = "SnapSiphon.cancelledBackgroundTasks.v1"
 
-    /// Must be called before the app finishes launching (we call it from init).
-    nonisolated func registerBackgroundTask() {
-        BGTaskScheduler.shared.register(forTaskWithIdentifier: Self.bgTaskID, using: nil) { [weak self] task in
-            guard let self, let task = task as? BGProcessingTask else {
-                task.setTaskCompleted(success: false)
-                return
-            }
-            self.handleBackgroundTask(task)
-        }
-    }
-
-    nonisolated private func handleBackgroundTask(_ task: BGProcessingTask) {
-        Task { @MainActor in
-            self.scheduleBackgroundBackup()   // chain the next window first
-            guard self.settings.backgroundBackup, PremiumStore.shared.isUnlocked,
-                  self.isConfigured, self.runTask == nil, self.pipelineTask == nil,
-                  !self.verifying else {
-                task.setTaskCompleted(success: true)
-                return
-            }
-            // On expiry, pause gracefully — the index checkpoints per file, so
-            // whatever uploaded stays uploaded and the rest resumes next window.
-            task.expirationHandler = { [weak self] in
-                Task { @MainActor in
-                    self?.pipelineTask?.cancel()
-                    self?.pause()
-                }
-            }
-            self.appendLog("Background window granted — backing up…", .info)
-            await self.scan()
-            // Same gate as Back Up Now: never upload into an unattached or
-            // conflicted repository. An attach prompt can't be answered from
-            // the background — leave it for the next foreground launch.
-            guard await self.prepareRepository() else {
-                task.setTaskCompleted(success: false)
-                return
-            }
-            self.start()
-            await self.runTask?.value
-            task.setTaskCompleted(success: self.phase == .finished)
-        }
-    }
-
-    /// Ask iOS for a future processing window (requires power + network, at
-    /// least 30 min out). iOS decides when — typically overnight on charge.
-    func scheduleBackgroundBackup() {
-        guard settings.backgroundBackup, PremiumStore.shared.isUnlocked, isConfigured else { return }
-        let request = BGProcessingTaskRequest(identifier: Self.bgTaskID)
-        request.requiresNetworkConnectivity = true
-        request.requiresExternalPower = true
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 30 * 60)
-        try? BGTaskScheduler.shared.submit(request)
+    /// 0.2.6 and earlier could leave a background task scheduled. Nothing
+    /// handles it any more, so this cancels it, once per install. Apple requires
+    /// a handler to register or run a task, but documents no such rule for
+    /// cancelling. The flag is saved first, so even if that ever crashed,
+    /// the app would open normally the next time.
+    static func cancelOldBackgroundTasks(
+        defaults: UserDefaults = .standard,
+        cancel: () -> Void = { BGTaskScheduler.shared.cancelAllTaskRequests() }
+    ) {
+        guard !defaults.bool(forKey: cancelledBackgroundTasksKey) else { return }
+        defaults.set(true, forKey: cancelledBackgroundTasksKey)
+        defaults.synchronize()   // a crash in the next line mustn't lose the flag
+        cancel()
     }
 
     // MARK: Reminder notifications
@@ -424,7 +429,7 @@ final class BackupEngine: ObservableObject {
     /// when the last completed run is more than 30 minutes old, so quick app
     /// switches don't thrash scans.
     func autoBackupIfDue() {
-        guard settings.autoStartOnLaunch, isConfigured, runTask == nil,
+        guard !demoMode, settings.autoStartOnLaunch, isConfigured, runTask == nil,
               phase != .scanning, !verifying else { return }
         let last = UserDefaults.standard.double(forKey: Self.lastRunKey)
         if last > 0, Date().timeIntervalSince1970 - last < 30 * 60 { return }
@@ -453,9 +458,13 @@ final class BackupEngine: ObservableObject {
 
     private func openIndex() {
         do {
-            let support = try FileManager.default.url(for: .applicationSupportDirectory,
-                                                      in: .userDomainMask, appropriateFor: nil, create: true)
-            let dir = support.appendingPathComponent("SnapSiphon", isDirectory: true)
+            // Demo mode gets an empty index of its own, so nothing it does can
+            // reach the real one.
+            let parent = demoMode
+                ? FileManager.default.temporaryDirectory.appendingPathComponent("demo-\(UUID().uuidString)")
+                : try FileManager.default.url(for: .applicationSupportDirectory,
+                                              in: .userDomainMask, appropriateFor: nil, create: true)
+            let dir = parent.appendingPathComponent("SnapSiphon", isDirectory: true)
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             index = try BackupIndex(directory: dir)
         } catch {
@@ -493,7 +502,9 @@ final class BackupEngine: ObservableObject {
         // Our position in the OLD repository's journal chain means nothing in
         // the new location — drop it so the next backup re-inspects the folder
         // (initializing it, or raising the attach prompt if a repo lives there).
-        setRepoPosition(generation: nil, nextSeq: 1, lastHash: "")
+        // A request may still reach the old folder. That's safe: if this phone
+        // ever goes back, its first write there goes past that request.
+        index?.detachFromRepository()
         repoConflict = nil
         pendingAttach = nil
         appendLog("Storage destination changed — the local index still describes the old repository. The next backup inspects the new folder; run Verify afterwards to re-queue anything the new bucket is missing, or Reset local index for a fresh start.", .warning)
@@ -535,8 +546,8 @@ final class BackupEngine: ObservableObject {
     }
 
     func makeClient() -> S3Client? {
-        guard s3Config.isComplete, let creds = S3CredentialStore.load() else { return nil }
-        return S3Client(config: s3Config, credentials: creds)
+        guard !demoMode, s3Config.isComplete, let creds = S3CredentialStore.load() else { return nil }
+        return S3Client(config: s3Config, credentials: creds, ledger: index)
     }
 
     func testConnection() async -> Result<Void, Error> {
@@ -569,6 +580,7 @@ final class BackupEngine: ObservableObject {
     /// count-comparison heuristics tried to notice. Now whatever the dashboard
     /// can count, the scan sees — there is nothing to fall behind.
     func scan() async {
+        guard !demoMode else { return }
         guard let index else { return }
         if !photoAuth.canRead {
             await requestPhotoAccess()
@@ -612,6 +624,8 @@ final class BackupEngine: ObservableObject {
             /// Every asset iOS showed us — the "still exists on this phone"
             /// set that deletion reconciliation is allowed to tombstone against.
             var liveIDs = Set<String>()
+            /// What the scan saw was saved. If not, its results can't be used.
+            var isSaved = false
         }
 
         // Enumerate AND index off the main actor so the UI stays live and we can
@@ -716,13 +730,19 @@ final class BackupEngine: ObservableObject {
                     park(clipID)
                 }
             }
-            idx.markLocalSeen(seenIDs)
-            idx.setHiddenFlags(hidden: hiddenIDs, visible: visibleIDs)
+            out.isSaved = (try? idx.recordScan(seen: seenIDs, hidden: hiddenIDs,
+                                               visible: visibleIDs)) != nil
             return out
         }.value
 
-        let added = outcome.added
         scanChecked = 0
+        // Stops before deletions are checked. A failed save sticks, so the
+        // backup that follows stops too.
+        guard requireHealthyIndex("saving the scan"), outcome.isSaved else {
+            scanStatus = "✗ The scan couldn't be saved, so it wasn't used"
+            return
+        }
+        let added = outcome.added
         refreshCounts()
         await refreshLibraryCounts()
 
@@ -753,13 +773,9 @@ final class BackupEngine: ObservableObject {
 
     // MARK: Repository chain state
 
-    /// Index-meta keys tracking where this instance believes the bucket's
-    /// journal chain head is. The bucket is the source of truth — these are
-    /// only our cached position in it.
+    /// Index-meta keys for repository properties. Our position in the chain
+    /// is kept separately (see `ChainPosition`).
     private enum RepoMeta {
-        static let generation = "repo.generation"
-        static let nextSeq = "repo.nextSeq"
-        static let lastHash = "repo.lastHash"
         static let salt = "repo.salt"      // blob-naming HMAC salt (hex)
         static let layout = "repo.layout"  // blob key layout (absent = flat)
     }
@@ -800,22 +816,26 @@ final class BackupEngine: ObservableObject {
         return v
     }
 
-    private var repoGeneration: Int? {
-        index?.metaValue(RepoMeta.generation).flatMap(Int.init)
-    }
-    private var repoNextSeq: Int {
-        index?.metaValue(RepoMeta.nextSeq).flatMap(Int.init) ?? 1
-    }
-    private var repoLastHash: String {
-        index?.metaValue(RepoMeta.lastHash) ?? ""
-    }
-    private func setRepoPosition(generation: Int?, nextSeq: Int, lastHash: String) {
-        index?.setMeta(RepoMeta.generation, generation.map(String.init))
-        index?.setMeta(RepoMeta.nextSeq, String(nextSeq))
-        index?.setMeta(RepoMeta.lastHash, lastHash)
+    private var repoGeneration: Int? { index?.chainPosition.generation }
+
+    private func repositoryChain(client: S3Client, index: BackupIndex) -> RepositoryChain {
+        RepositoryChain(
+            client: client, index: index, work: work,
+            identity: keyManager.exportSecret().flatMap { try? Age.Identity(bech32: $0) },
+            instanceID: Self.instanceID,
+            onEvent: { [weak self] event in
+                Task { @MainActor in self?.logChainEvent(event) }
+            })
     }
 
-    private static let repoISO = ISO8601DateFormatter()
+    private func logChainEvent(_ event: RepositoryChain.Event) {
+        switch event {
+        case .conditionalWritesUnsupported:
+            appendLog("This provider doesn't support conditional writes — using plain journal writes from now on (the pre-write ownership check and post-write read-back still apply).", .info)
+        case .savedWriteLost(let slot):
+            appendLog("An unfinished repository write (generation \(slot.gen), \(slot.seq == 0 ? "checkpoint" : "journal \(slot.seq)")) can't be sent again, because its saved copy is missing or damaged. The changes are still in this phone's index. The next write is a full checkpoint in a newer generation, past the old one in case it arrives late.", .warning)
+        }
+    }
 
     // MARK: Skip reasons
 
@@ -849,6 +869,8 @@ final class BackupEngine: ObservableObject {
         // existing on the phone — tombstoning them would mark valid backups
         // deleted (and purge could destroy them).
         guard photoAuth == .authorized else { return }
+        // Nor while the phone is locked: Photos may not show everything then.
+        guard canUsePlaintext else { return }
 
         // Resurrect tombstones whose asset is back in the library. Motion-clip
         // records (#live suffix) follow their still's presence.
@@ -874,20 +896,16 @@ final class BackupEngine: ObservableObject {
             appendLog("\(orphans.count) of \(uploadedPairs.count) backed-up photos are missing from the library — refusing to mark them deleted (safety fuse). If this is intentional, delete in smaller batches or reset the index.", .warning)
             return
         }
-        // Rows whose asset is gone and that never made it into the repository:
-        // drop them so they don't retry (and fail) forever. Anything that WAS
-        // journaled or uploaded gets a proper tombstone instead — silently
-        // hard-deleting it would leave the repository claiming an asset that
-        // this cache no longer tracks.
+        // Rows whose asset is gone and that were never stored at this
+        // destination: drop them so they don't retry (and fail) forever.
+        // Stored photos being repaired are left to the rules above, like any
+        // other stored photo. They may never have been on this phone.
         let liveSet = liveIDs
         let now = Date()
         for rec in index.pendingRecords(limit: 100_000)
-        where !liveSet.contains(AssetRecord.baseIdentifier(rec.localIdentifier)) {
-            if !rec.uuid.isEmpty && (rec.journaled || rec.uploadedAt != nil) {
-                index.markDeleted(rec.localIdentifier, at: now)
-            } else {
-                index.hardDeleteRecord(rec.localIdentifier)
-            }
+        where !liveSet.contains(AssetRecord.baseIdentifier(rec.localIdentifier))
+            && !index.mayBeStored(rec.localIdentifier) {
+            index.hardDeleteRecord(rec.localIdentifier)
         }
         for orphan in orphans { index.markDeleted(orphan.id, at: now) }
         if !orphans.isEmpty {
@@ -952,8 +970,22 @@ final class BackupEngine: ObservableObject {
         let days = min(max(settings.deleteGraceDays, BackupSettings.graceRange.lowerBound),
                        BackupSettings.graceRange.upperBound)
         let cutoff = Calendar.current.date(byAdding: .day, value: -days, to: Date()) ?? Date()
+        guard !index.purgeableRecords(before: cutoff).isEmpty else { return (0, 0, 0) }
+        guard let writer = repositoryWriter(client: client, index: index, for: "Cleanup") else { return (0, 0, 0) }
+        // Never delete blobs from a repository we can't write to. An
+        // outstanding write is settled first, so a purge can't overtake it.
+        guard await exclusively({
+            guard self.repoConflict == nil,
+                  await self.ownsChainHead(client: client, index: index) else { return false }
+            return await self.writeCheckpoint(with: writer, onlyIfNeeded: true)
+        }) else {
+            appendLog("Cleanup skipped — the repository isn't ready to record it.", .warning)
+            return (0, 0, 0)
+        }
         let records = index.purgeableRecords(before: cutoff)
         guard !records.isEmpty else { return (0, 0, 0) }
+        index.markPurgeStarted(records.map(\.localIdentifier))
+        guard requireHealthyIndex("starting a cleanup") else { return (0, 0, 0) }
 
         var freed: [AssetRecord] = []
         var blocked = 0
@@ -1021,20 +1053,11 @@ final class BackupEngine: ObservableObject {
         }
         if !freed.isEmpty {
             // The deletion tombstone was journaled when the photo disappeared.
-            // Once absence is confirmed above, journal the final purge and then
-            // drop the cache row. If this flush fails, the tombstone stays and
-            // the empty remote object is safely reconciled on the next cleanup.
-            let at = Self.repoISO.string(from: Date())
-            let purgeEntries = freed.map { r in
-                Repo.Entry(op: .purge, uuid: r.uuid, localIdentifier: r.localIdentifier, at: at)
-            }
-            // Rollover is deferred so a checkpoint can never snapshot rows we
-            // are about to hard-delete (it would immortalize tombstones whose
-            // blobs are already gone).
-            if await flushJournal(extra: purgeEntries, deferRollover: true) {
-                for r in freed { index.hardDeleteRecord(r.localIdentifier) }
-                await rolloverIfDue()
-            }
+            // Once absence is confirmed above, journal the final purge. The
+            // rows go in the same transaction, so no checkpoint can include
+            // them after that. If this fails, the tombstones stay and are
+            // purged again next time, which is harmless.
+            await flushJournal(purging: freed)
             let names = freed.prefix(4).map(\.filename).filter { !$0.isEmpty }
             let sample = names.isEmpty ? "" :
                 " (\(names.joined(separator: ", "))\(freed.count > names.count ? ", …" : ""))"
@@ -1080,7 +1103,10 @@ final class BackupEngine: ObservableObject {
     /// and re-establish everything by re-uploading.
     func confirmFreshInitRequeueAll() {
         guard let index else { return }
-        let n = index.requeueAllUploaded()
+        guard let n = try? index.startFreshDestination() else {
+            requireHealthyIndex("starting at a new destination")
+            return
+        }
         allowInitWithStaleCache = true
         pendingFreshInit = nil
         refreshCounts()
@@ -1094,163 +1120,106 @@ final class BackupEngine: ObservableObject {
     /// User-tunable.
     private var journalsPerGeneration: Int { settings.checkpointEveryJournals }
 
-    /// List every metadata key under checkpoints/, parsed to (gen, seq).
-    private func listMetadata(client: S3Client) async throws -> [(gen: Int, seq: Int)] {
-        var parsed: [(gen: Int, seq: Int)] = []
-        var token: String? = nil
-        let pfx = client.fullKey(for: "")
-        repeat {
-            let page = try await client.listObjects(subPrefix: "checkpoints/", continuationToken: token)
-            for o in page.objects {
-                let rel = o.key.hasPrefix(pfx) ? String(o.key.dropFirst(pfx.count)) : o.key
-                if let p = Repo.parseMetadataKey(rel) { parsed.append(p) }
-            }
-            token = page.next
-        } while token != nil
-        return parsed
+    /// The running chain operation, if any. Everything that checks, extends or
+    /// replaces our chain position takes its turn here: a journal committed
+    /// between a checkpoint's snapshot and its PUT would be missing from the
+    /// new generation. Overlapping calls WAIT, then run their own work. Never
+    /// skip-and-report-success — purge relies on the result.
+    private var chainTask: Task<Bool, Never>?
+
+    /// Not reentrant: `operation` must not call this again.
+    private func exclusively(_ operation: @escaping @MainActor () async -> Bool) async -> Bool {
+        while let inflight = chainTask { _ = await inflight.value }
+        let task = Task { @MainActor in
+            defer { self.chainTask = nil }
+            return await operation()
+        }
+        chainTask = task
+        return await task.value
     }
 
-    /// Serialization for journal flushes: overlapping calls WAIT for the
-    /// in-flight one, then run their own (its outcome doesn't cover their
-    /// entries). Never skip-and-report-success — purge relies on the result.
-    private var flushTask: Task<Bool, Never>?
-
     /// Commit every un-journaled cache change (uploads, tombstones,
-    /// resurrections) plus any `extra` entries (purges) to the next journal
+    /// resurrections) plus any purges to the next journal
     /// file in the chain. Returns true when there was nothing to do or the
     /// write succeeded. Blobs are already uploaded by the time their entries
     /// are journaled — the upload-before-commit rule.
     @discardableResult
-    func flushJournal(extra: [Repo.Entry] = [], deferRollover: Bool = false) async -> Bool {
-        while let inflight = flushTask { _ = await inflight.value }
-        let task = Task { await self.performFlush(extra: extra, deferRollover: deferRollover) }
-        flushTask = task
-        let result = await task.value
-        flushTask = nil
-        return result
+    func flushJournal(purging purged: [AssetRecord] = []) async -> Bool {
+        await exclusively { await self.performFlush(purging: purged) }
     }
 
-    /// Confirm the bucket agrees this device holds the chain head for
-    /// `generation`, expecting to write `seq` next. Self-heals the
-    /// "PUT landed but the position update was lost" case by recognizing our
-    /// own instance ID inside the head journal and advancing past it.
-    private func verifyChainHead(client: S3Client, generation: Int, seq: Int) async -> Bool {
-        do {
-            let entries = try await listMetadata(client: client)
-            if let newest = entries.map(\.gen).max(), newest > generation {
-                repoConflict = "The repository has moved on to generation \(newest) while this device is still at \(generation) — another install compacted or took it over. Use Settings → Reload index from repository to catch up (nothing is lost), or give this device its own folder."
-                appendLog(repoConflict!, .error)
-                return false
-            }
-            let maxSeq = entries.filter { $0.gen == generation }.map(\.seq).max() ?? -1
-            if maxSeq < seq {
-                guard maxSeq == seq - 1 else {
-                    repoConflict = "Repository history is behind this device: generation \(generation) ends at \(maxSeq), but journal \(seq - 1) was expected. History may have been deleted or rolled back. Backup is blocked; do not write to this folder until it is inspected or restored."
-                    appendLog(repoConflict!, .error)
-                    return false
-                }
-                // Single-writer guard: verify the actual current head is still
-                // the exact ciphertext this device previously committed. Done
-                // on EVERY provider, not just the ones known to lack
-                // conditional PUTs: a provider that silently ignores
-                // If-None-Match looks exactly like one that honours it, so
-                // "conditional writes work here" can never be assumed. One
-                // small GET per flush is the price of not guessing.
-                let headKey = seq == 1
-                    ? Repo.checkpointKey(gen: generation)
-                    : Repo.journalKey(gen: generation, seq: seq - 1)
-                let headURL = tempDir.appendingPathComponent("head-check-\(UUID().uuidString).age")
-                defer { try? FileManager.default.removeItem(at: headURL) }
-                try await client.getObject(key: client.fullKey(for: headKey), to: headURL)
-                let remoteHash = try Repo.sha256Hex(fileAt: headURL)
-                guard !repoLastHash.isEmpty, remoteHash == repoLastHash else {
-                    repoConflict = "Repository head \(generation)/\(maxSeq) was replaced or written by another device. Same-folder multi-device backup is not supported. Backup is blocked; use a separate folder or explicitly take over after retiring the other writer."
-                    appendLog(repoConflict!, .error)
-                    return false
-                }
-                return true
-            }
-            // Head at/ahead of our write point. If it's OUR journal (a PUT that
-            // landed while the position update was lost to a crash/timeout),
-            // adopt it and continue — not a conflict.
-            if maxSeq == seq,
-               let secret = keyManager.exportSecret(),
-               let identity = try? Age.Identity(bech32: secret) {
-                let jURL = tempDir.appendingPathComponent("head-\(UUID().uuidString).age")
-                defer { try? FileManager.default.removeItem(at: jURL) }
-                try await client.getObject(key: client.fullKey(for: Repo.journalKey(gen: generation, seq: seq)), to: jURL)
-                let data = try Data(contentsOf: jURL)
-                if let journal = try? Repo.decodeJournal(data, identity: identity, tempDir: tempDir),
-                   journal.instance == Self.instanceID {
-                    setRepoPosition(generation: generation, nextSeq: seq + 1, lastHash: Repo.sha256Hex(data))
-                    appendLog("Recovered from an interrupted journal write — journal \(generation)/\(seq) was already committed by this device.", .info)
-                    return true
-                }
-            }
-            repoConflict = "Another device appears to be writing to this repository (found journal \(maxSeq) in generation \(generation), expected to write \(seq)). Two writers in one folder WILL corrupt both backups — each device needs its own folder. Change the folder in Storage settings, or use 'Take over repository' if the other device is retired."
-            appendLog(repoConflict!, .error)
-            return false
-        } catch {
-            appendLog("Could not check the repository head: \(error.localizedDescription)", .warning)
-            return false
+    private func raiseConflict(_ conflict: RepositoryChain.Conflict) {
+        repoConflict = conflict.localizedDescription
+        appendLog(conflict.localizedDescription, .error)
+    }
+
+    /// Log a failed metadata write, blocking backups if it was a conflict.
+    private func reportWriteFailure(_ what: String, _ error: Error) {
+        if let conflict = error as? RepositoryChain.Conflict {
+            raiseConflict(conflict)
+        } else if DeviceLock.explains(error, protectedDataAvailable: canUsePlaintext) {
+            appendLog("\(what): \(DeviceLock.Locked().localizedDescription)", .warning)
+        } else {
+            appendLog("\(what): \(error.localizedDescription)", .error)
         }
     }
 
-    private func performFlush(extra: [Repo.Entry], deferRollover: Bool) async -> Bool {
+    /// Check the bucket's head against our position (see
+    /// `RepositoryChain.settleHead`), logging a settled write and raising any
+    /// conflict. Returns nil when storage or the index couldn't be read, or an
+    /// outstanding write couldn't be settled yet.
+    private func settleHead(client: S3Client, index: BackupIndex) async -> RepositoryChain.Head? {
+        do {
+            let head = try await repositoryChain(client: client, index: index).settleHead()
+            switch head {
+            case .settled(let slot):
+                let what = slot.seq == 0 ? "checkpoint \(slot.gen)" : "journal \(slot.gen)/\(slot.seq)"
+                appendLog("Finished an interrupted write — \(what) is confirmed.", .info)
+            case .conflict(let conflict):
+                raiseConflict(conflict)
+            case .empty, .unattached, .current:
+                break
+            }
+            return requireHealthyIndex("checking the repository head") ? head : nil
+        } catch let conflict as RepositoryChain.Conflict {
+            raiseConflict(conflict)
+            return .conflict(conflict)
+        } catch {
+            appendLog("Could not confirm the repository head: \(error.localizedDescription) No new repository changes will be written until this works.", .warning)
+            return nil
+        }
+    }
+
+    /// Whether this device is attached and holds the chain head, after
+    /// settling any interrupted write of its own.
+    private func ownsChainHead(client: S3Client, index: BackupIndex) async -> Bool {
+        switch await settleHead(client: client, index: index) {
+        case .current, .settled: return true
+        case .empty, .unattached, .conflict, nil: return false
+        }
+    }
+
+    private func performFlush(purging purged: [AssetRecord]) async -> Bool {
         guard let index, let client = makeClient() else { return false }
         guard repoConflict == nil else { return false }
-        guard let generation = repoGeneration else { return false }   // repo not attached yet
+        guard repoGeneration != nil else { return false }   // repo not attached yet
         guard requireHealthyIndex("preparing a journal") else { return false }
 
-        let dirty = index.unjournaledRecords()
-        guard requireHealthyIndex("reading pending journal changes") else { return false }
-        if dirty.isEmpty && extra.isEmpty { return true }
-        let recipients: [Age.Recipient]
+        let destination = client.config.destinationID
         do {
-            recipients = try keyManager.validatedRecipients()
+            if index.unjournaledCount() == 0, purged.isEmpty, try index.pendingWrite() == nil,
+               try !index.needsCheckpoint(for: destination) { return true }
         } catch {
-            appendLog("Journal blocked: a configured encryption recipient is invalid. No recipient was silently skipped.", .error)
+            reportWriteFailure("Could not read the repository state", error)
             return false
         }
-        guard !recipients.isEmpty else { return false }
-
-        guard await verifyChainHead(client: client, generation: generation, seq: repoNextSeq) else {
-            return false
-        }
-        let seq = repoNextSeq   // may have advanced via self-heal
-
-        let iso = Self.repoISO
-        let at = iso.string(from: Date())
-        var entries = dirty.map { r in
-            Repo.Entry(op: r.state == .deleted ? .delete : .add,
-                       uuid: r.uuid,
-                       localIdentifier: r.localIdentifier,
-                       filename: r.filename.isEmpty ? nil : r.filename,
-                       mediaType: r.mediaType.rawValue,
-                       size: r.byteSize > 0 ? r.byteSize : nil,
-                       plaintextHash: r.plaintextHash,
-                       ciphertextHash: r.ciphertextHash,
-                       createdAt: r.createdAt.map { iso.string(from: $0) },
-                       hidden: r.hidden ? true : nil,
-                       at: at)
-        }
-        entries.append(contentsOf: extra)
-        let journal = Repo.Journal(generation: generation, seq: seq, prevHash: repoLastHash,
-                                   device: UIDevice.current.name, instance: Self.instanceID,
-                                   createdAt: at, entries: entries)
-
-        let encURL = tempDir.appendingPathComponent("journal-\(UUID().uuidString).age")
-        defer { try? FileManager.default.removeItem(at: encURL) }
+        guard let writer = repositoryWriter(client: client, index: index, for: "Journal") else { return false }
+        guard await ownsChainHead(client: client, index: index),
+              await writeCheckpoint(with: writer, onlyIfNeeded: true) else { return false }
         do {
-            let data = try Repo.encodeJournal(journal, recipients: recipients)
-            try data.write(to: encURL)
-            let md5 = Data(Insecure.MD5.hash(data: data)).base64EncodedString()
-            let key = client.fullKey(for: Repo.journalKey(gen: generation, seq: seq))
-            try await putMetadataObject(client: client, fileURL: encURL, key: key, md5: md5)
-            index.markJournaled(records: dirty)
+            guard let journal = try await writer.writeJournal(purging: purged) else { return true }
             guard requireHealthyIndex("recording a journal commit") else { return false }
-            setRepoPosition(generation: generation, nextSeq: seq + 1, lastHash: Repo.sha256Hex(data))
-            guard requireHealthyIndex("saving the repository chain position") else { return false }
+            let (slot, entries) = (journal.slot, journal.entries)
             // Break the commit down by operation so deletions are visible in
             // the activity feed, not buried inside "N changes".
             var parts: [String] = []
@@ -1260,125 +1229,54 @@ final class BackupEngine: ObservableObject {
             if adds > 0 { parts.append("\(adds) added") }
             if deletes > 0 { parts.append("\(deletes) deleted") }
             if purges > 0 { parts.append("\(purges) purged") }
-            appendLog("Journal \(generation)/\(seq) committed — \(parts.isEmpty ? "\(entries.count) changes" : parts.joined(separator: " · ")).", .info)
+            appendLog("Journal \(slot.gen)/\(slot.seq) committed — \(parts.isEmpty ? "\(entries.count) changes" : parts.joined(separator: " · ")).", .info)
             PewPew.shared.play(.journal)
             // Compaction: enough journals → roll a fresh self-contained
-            // generation (checkpoint carries the whole state). Deferred during
-            // a purge flush so the snapshot never captures rows the caller is
-            // about to hard-delete.
-            if !deferRollover && seq + 1 > journalsPerGeneration {
-                await writeCheckpoint(generation: generation + 1)
+            // generation (checkpoint carries the whole state).
+            if slot.seq + 1 > journalsPerGeneration {
+                await writeCheckpoint(with: writer)
             }
             return true
         } catch {
-            appendLog("Journal write failed (changes stay queued): \(error.localizedDescription)", .error)
+            reportWriteFailure("Journal write failed (changes stay queued)", error)
             return false
         }
     }
 
-    /// Providers that rejected a conditional PUT — B2 answers 501 ("a header
-    /// you provided implies functionality that is not implemented") rather
-    /// than ignoring the header; others say 400 InvalidArgument/NotImplemented.
-    /// Remembered per endpoint so we only pay one failed request, ever.
-    private func conditionalPutUnsupportedKey() -> String {
-        "SnapSiphon.noConditionalPut.\(s3Config.endpoint)"
-    }
-
-    /// Whether an HTTP failure means "this provider doesn't do If-None-Match"
-    /// (fall back to plain writes) as opposed to a genuine request problem.
-    /// Any 501 qualifies; a 400 only when the body blames the header or the
-    /// capability, so an unrelated bad request still surfaces as an error.
-    private static func rejectsConditionalPut(code: Int, body: String) -> Bool {
-        if code == 501 { return true }
-        guard code == 400 else { return false }
-        let b = body.lowercased()
-        return b.contains("if-none-match") || b.contains("notimplemented") || b.contains("invalidargument")
-    }
-
-    /// PUT a journal/checkpoint file, preferring a conditional
-    /// (If-None-Match: *) write where the provider supports it — that makes
-    /// the LIST→PUT ownership race atomic. When the provider rejects the
-    /// header the capability is remembered as absent and the write retries
-    /// plain. Either way the object is read back afterwards: a provider can
-    /// silently IGNORE the header, which from here is indistinguishable from
-    /// honouring it, so the conditional write is only ever an extra — never
-    /// the thing the single-writer guarantee rests on.
-    private func putMetadataObject(client: S3Client, fileURL: URL, key: String, md5: String) async throws {
-        func create(conditional: Bool) async throws {
-            do {
-                try await client.createObject(fileURL: fileURL, key: key,
-                                              contentType: "application/age", contentMD5: md5,
-                                              ifNoneMatch: conditional, tempDir: tempDir)
-            } catch S3Error.occupied {
-                repoConflict = "A different writer already created repository metadata at this position. Same-folder multi-device backup is not supported; backup is blocked."
-                throw S3Error.malformedResponse(repoConflict!)
-            }
-        }
-        let conditional = !UserDefaults.standard.bool(forKey: conditionalPutUnsupportedKey())
+    /// nil, after logging why, if a recipient is invalid or there are none.
+    private func repositoryWriter(client: S3Client, index: BackupIndex,
+                                  for what: String) -> RepositoryWriter? {
         do {
-            try await create(conditional: conditional)
-        } catch S3Error.http(let code, let body) where conditional && Self.rejectsConditionalPut(code: code, body: body) {
-            UserDefaults.standard.set(true, forKey: conditionalPutUnsupportedKey())
-            appendLog("This provider doesn't support conditional writes — using plain journal writes from now on (the pre-write ownership check and post-write read-back still apply).", .info)
-            try await create(conditional: false)
-        }
-        // Read the key back immediately so a same-sequence overwrite visible
-        // now becomes a hard conflict instead of a silently advanced local
-        // position. Unconditional (see above): a journal is a few KB, and this
-        // is what makes every provider as safe as the ones without
-        // conditional writes.
-        let checkURL = tempDir.appendingPathComponent("journal-check-\(UUID().uuidString).age")
-        defer { try? FileManager.default.removeItem(at: checkURL) }
-        try await client.getObject(key: key, to: checkURL)
-        guard try Repo.sha256Hex(fileAt: checkURL) == Repo.sha256Hex(fileAt: fileURL) else {
-            repoConflict = "The repository metadata just written was replaced by another writer. Same-folder multi-device backup is not supported; backup is blocked."
-            throw S3Error.malformedResponse(repoConflict!)
+            let recipients = try keyManager.validatedRecipients()
+            guard !recipients.isEmpty else { return nil }
+            return RepositoryWriter(chain: repositoryChain(client: client, index: index),
+                                    recipients: recipients, deviceName: UIDevice.current.name,
+                                    canUsePlaintext: { self.canUsePlaintext })
+        } catch {
+            appendLog("\(what) blocked: a configured encryption recipient is invalid. No recipient was silently skipped.", .error)
+            return nil
         }
     }
 
-    /// Roll into a fresh generation if the current one is past the journal
-    /// threshold (used after purge flushes that deferred their rollover).
-    private func rolloverIfDue() async {
-        guard repoConflict == nil, let generation = repoGeneration else { return }
-        if repoNextSeq > journalsPerGeneration {
-            await writeCheckpoint(generation: generation + 1)
-        }
-    }
-
-    /// Snapshot the entire cache into an encrypted SQLite checkpoint and start
-    /// generation `generation` with it. The previous generation stays on disk,
-    /// fully self-contained (append-only friendly).
+    /// Start a new generation with a checkpoint of the whole index. The
+    /// previous one stays in storage, fully self-contained (append-only
+    /// friendly). With `onlyIfNeeded`, it's written only if it has to come
+    /// before the next journal. Returns false if a write was needed and
+    /// failed. Call inside `exclusively`, once the head is settled.
     @discardableResult
-    private func writeCheckpoint(generation: Int) async -> Bool {
-        guard let index, let client = makeClient() else { return false }
-        guard requireHealthyIndex("preparing a checkpoint") else { return false }
-        let recipients: [Age.Recipient]
+    private func writeCheckpoint(with writer: RepositoryWriter,
+                                 onlyIfNeeded: Bool = false) async -> Bool {
         do {
-            recipients = try keyManager.validatedRecipients()
-        } catch {
-            appendLog("Checkpoint blocked: a configured encryption recipient is invalid. No recipient was silently skipped.", .error)
-            return false
-        }
-        guard !recipients.isEmpty else { return false }
-        let token = UUID().uuidString
-        let dbURL = tempDir.appendingPathComponent("\(token).ckpt.sqlite")
-        let encURL = tempDir.appendingPathComponent("\(token).ckpt.age")
-        defer {
-            try? FileManager.default.removeItem(at: dbURL)
-            try? FileManager.default.removeItem(at: encURL)
-        }
-        do {
-            try index.snapshot(to: dbURL)
-            let digests = try AssetProcessor.encryptFile(at: dbURL, to: encURL, recipients: recipients)
-            let key = client.fullKey(for: Repo.checkpointKey(gen: generation))
-            try await putMetadataObject(client: client, fileURL: encURL, key: key,
-                                        md5: digests.ciphertextMD5Base64)
-            setRepoPosition(generation: generation, nextSeq: 1, lastHash: digests.ciphertextSHA256)
-            appendLog("Checkpoint written — generation \(generation) begins.", .success)
-            PewPew.shared.play(.checkpoint)
+            let slot = onlyIfNeeded ? try await writer.writeCheckpointIfNeeded()
+                                    : try await writer.writeCheckpoint()
+            guard requireHealthyIndex("recording a checkpoint") else { return false }
+            if let slot {
+                appendLog("Checkpoint written — generation \(slot.gen) begins.", .success)
+                PewPew.shared.play(.checkpoint)
+            }
             return true
         } catch {
-            appendLog("Checkpoint write failed: \(error.localizedDescription)", .error)
+            reportWriteFailure("Checkpoint write failed", error)
             return false
         }
     }
@@ -1387,20 +1285,28 @@ final class BackupEngine: ObservableObject {
     /// generation regardless of the rollover threshold.
     func compactNow() async {
         guard repoConflict == nil else { checkpointStatus = "✗ Resolve the repository conflict first"; return }
-        guard let generation = repoGeneration, let client = makeClient() else {
+        guard let index, repoGeneration != nil, let client = makeClient() else {
             checkpointStatus = "✗ No repository yet — run a backup first"; return
+        }
+        guard let writer = repositoryWriter(client: client, index: index, for: "Checkpoint") else {
+            checkpointStatus = "✗ No valid encryption recipient"; return
         }
         checkpointStatus = "Writing checkpoint…"
         guard await flushJournal() else { checkpointStatus = "✗ Could not commit pending changes"; return }
         // A clean cache skips the flush's head check entirely — verify
         // ownership explicitly so a retired-and-revived device can't clobber
         // the new writer's checkpoint.
-        guard await verifyChainHead(client: client, generation: repoGeneration ?? generation, seq: repoNextSeq) else {
-            checkpointStatus = "✗ Repository head has moved — see the conflict message"; return
+        _ = await exclusively {
+            guard await self.ownsChainHead(client: client, index: index) else {
+                self.checkpointStatus = "✗ Could not confirm this device holds the repository head (see activity log)"
+                return false
+            }
+            let written = await self.writeCheckpoint(with: writer)
+            self.checkpointStatus = written
+                ? "✓ Checkpoint written — repository compacted"
+                : "✗ Checkpoint write failed (see activity log)"
+            return written
         }
-        checkpointStatus = await writeCheckpoint(generation: (repoGeneration ?? generation) + 1)
-            ? "✓ Checkpoint written — repository compacted"
-            : "✗ Checkpoint write failed (see activity log)"
     }
 
     /// Called before the first upload of a pipeline. Returns true when the
@@ -1409,51 +1315,63 @@ final class BackupEngine: ObservableObject {
     /// raises the attach sheet — silently taking over someone else's chain (or
     /// double-writing it) is the one unrecoverable mistake this design has.
     func prepareRepository() async -> Bool {
-        guard index != nil, let client = makeClient() else { return false }
+        await exclusively { await self.performPrepare() }
+    }
+
+    private func performPrepare() async -> Bool {
+        guard let index, let client = makeClient() else { return false }
         guard requireHealthyIndex("checking the repository") else { return false }
         if repoConflict != nil {
             appendLog("Backup blocked — resolve the repository conflict first.", .error)
             return false
         }
-        if let generation = repoGeneration {
-            // An attached repository still gets a head check before any new
-            // blobs upload. Same-folder multi-device use is unsupported; any
-            // foreign advance or history gap is a hard conflict.
-            return await verifyChainHead(client: client, generation: generation, seq: repoNextSeq)
-        }
-        do {
-            let entries = try await listMetadata(client: client)
-            if entries.isEmpty {
-                // Virgin bucket/folder. If the cache still lists uploads, they
-                // came from a DIFFERENT destination — a checkpoint written now
-                // would claim backups this bucket doesn't hold. Requeue them
-                // first (content addressing makes re-upload skip nothing that
-                // is actually present) so the repository never lies.
-                let stale = index?.counts().uploaded ?? 0
-                if stale > 0, !allowInitWithStaleCache {
-                    pendingFreshInit = FreshInitInfo(staleUploads: stale)
-                    appendLog("This folder is empty, but the index lists \(Format.count(stale)) backups from a previous destination. Choose how to proceed — see the prompt.", .warning)
-                    return false
-                }
-                allowInitWithStaleCache = false
-                appendLog("Initializing repository…", .info)
-                // Salt and layout must exist BEFORE the checkpoint so the
-                // snapshot carries them (readers learn both from it).
-                try ensureRepoSalt()
-                index?.setMeta(RepoMeta.layout, Repo.shardedLayout)
-                guard requireHealthyIndex("initializing repository metadata") else { return false }
-                return await writeCheckpoint(generation: 1)
-            }
+        guard let writer = repositoryWriter(client: client, index: index, for: "Backup") else { return false }
+        // Checked even when attached, before any new blobs upload: same-folder
+        // multi-device use is unsupported, so any foreign advance or history
+        // gap is a hard conflict.
+        switch await settleHead(client: client, index: index) {
+        case .current, .settled: return await writeCheckpoint(with: writer, onlyIfNeeded: true)
+        case .conflict, nil: return false
+        case .empty: return await initializeRepository(index: index, writer: writer)
+        case .unattached(let slots):
             // Existing repository, and this install has no position in it.
-            let gens = Set(entries.map(\.gen))
+            let gens = Set(slots.map(\.gen))
             pendingAttach = ExistingRepoInfo(generations: gens.count,
-                                             journalFiles: entries.filter { $0.seq > 0 }.count)
+                                             journalFiles: slots.filter { $0.seq > 0 }.count)
             appendLog("This folder already contains a SnapSiphon repository (\(gens.count) generation\(gens.count == 1 ? "" : "s")). Backup is paused until you choose how to attach — see the prompt.", .warning)
             return false
-        } catch {
-            appendLog("Could not inspect the repository: \(error.localizedDescription)", .error)
+        }
+    }
+
+    /// Start a repository in an empty bucket or folder, normally at generation 1.
+    private func initializeRepository(index: BackupIndex, writer: RepositoryWriter) async -> Bool {
+        // If the cache still lists uploads, they came from a DIFFERENT
+        // destination — a checkpoint written now would claim backups this
+        // bucket doesn't hold. Requeue them first (content addressing makes
+        // re-upload skip nothing that is actually present) so the repository
+        // never lies.
+        let stale = index.storedPhotoCount()
+        if stale > 0, !allowInitWithStaleCache {
+            pendingFreshInit = FreshInitInfo(staleUploads: stale)
+            appendLog("This folder is empty, but the index lists \(Format.count(stale)) backups from a previous destination. Choose how to proceed — see the prompt.", .warning)
             return false
         }
+        allowInitWithStaleCache = false
+        appendLog("Initializing repository…", .info)
+        do {
+            // Nothing is stored here yet. This also forgets tombstones, which
+            // the prompt above doesn't count.
+            try index.startFreshDestination()
+            // Salt and layout must exist BEFORE the checkpoint so the snapshot
+            // carries them (readers learn both from it).
+            try ensureRepoSalt()
+        } catch {
+            appendLog("Could not initialize the repository: \(error.localizedDescription)", .error)
+            return false
+        }
+        index.setMeta(RepoMeta.layout, Repo.shardedLayout)
+        guard requireHealthyIndex("initializing repository metadata") else { return false }
+        return await writeCheckpoint(with: writer)
     }
 
     /// Rebuild the local cache from the bucket: newest complete checkpoint,
@@ -1461,6 +1379,10 @@ final class BackupEngine: ObservableObject {
     /// success this device owns the chain head (it may append next).
     @discardableResult
     func restoreIndexFromRepo() async -> Bool {
+        await exclusively { await self.performRestoreIndex() }
+    }
+
+    private func performRestoreIndex() async -> Bool {
         guard let index, let client = makeClient() else {
             attachStatus = "✗ Storage not configured"; return false
         }
@@ -1470,90 +1392,22 @@ final class BackupEngine: ObservableObject {
         }
         attachProgress = WorkProgress(
             title: "Reading repository", completed: 1, total: 3,
-            detail: "Finding the newest readable checkpoint…")
+            detail: "Reading the newest checkpoint…")
         defer { attachProgress = nil }
         attachStatus = "Reading repository…"
+        let scratch = work.plaintext.appendingPathComponent("reload-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: scratch) }
         do {
-            let entries = try await listMetadata(client: client)
-            let byGen = Dictionary(grouping: entries, by: \.gen)
-            let candidates = byGen.filter({ $0.value.contains(where: { $0.seq == 0 }) }).keys.sorted(by: >)
-            guard !candidates.isEmpty else {
-                attachStatus = "✗ No complete checkpoint found in this folder"
-                return false
-            }
-            let token = UUID().uuidString
-            let encURL = tempDir.appendingPathComponent("\(token).ckpt.age")
-            let dbURL = tempDir.appendingPathComponent("\(token).ckpt.sqlite")
-            defer {
-                try? FileManager.default.removeItem(at: encURL)
-                try? FileManager.default.removeItem(at: dbURL)
-            }
-            var selectedGeneration: Int?
-            var lastHash = ""
-            for candidate in candidates {
-                do {
-                    try? FileManager.default.removeItem(at: encURL)
-                    try? FileManager.default.removeItem(at: dbURL)
-                    try await client.getObject(
-                        key: client.fullKey(for: Repo.checkpointKey(gen: candidate)),
-                        to: encURL)
-                    lastHash = try Repo.sha256Hex(fileAt: encURL)
-                    try Age.decryptFile(at: encURL, to: dbURL, identity: identity)
-                    selectedGeneration = candidate
-                    break
-                } catch {
-                    appendLog("Checkpoint generation \(candidate) is unreadable — trying the previous generation: \(error.localizedDescription)", .warning)
-                }
-            }
-            guard let gen = selectedGeneration else {
-                throw S3Error.malformedResponse("no checkpoint generation could be decrypted")
-            }
-            attachProgress = WorkProgress(
-                title: "Replaying history", completed: 2, total: 3,
-                detail: "Checkpoint loaded; validating journals…")
-            // Detach BEFORE importing: if the replay dies mid-way (network),
-            // the index must hold NO chain position — a stale one would let
-            // the next backup silently fork an abandoned generation. The
-            // attach prompt simply re-raises and the reload is retried.
-            setRepoPosition(generation: nil, nextSeq: 1, lastHash: "")
-            try index.importSnapshot(from: dbURL)
-            guard requireHealthyIndex("importing a repository checkpoint") else { return false }
-
-            let seqs = byGen[gen]!.map(\.seq).filter { $0 > 0 }.sorted()
-            if let maxSeq = seqs.last, seqs != Array(1...maxSeq) {
-                throw S3Error.malformedResponse(
-                    "generation \(gen) has a journal sequence gap; refusing to take ownership")
-            }
-            var applied = 0
-            for seq in seqs {
-                attachStatus = "Replaying journal \(seq) of \(seqs.count)…"
-                attachProgress = WorkProgress(
-                    title: "Replaying history", completed: 2, total: 3,
-                    detail: "Journal \(seq) of \(seqs.count)")
-                let jURL = tempDir.appendingPathComponent("\(token)-j\(seq).age")
-                defer { try? FileManager.default.removeItem(at: jURL) }
-                try await client.getObject(key: client.fullKey(for: Repo.journalKey(gen: gen, seq: seq)), to: jURL)
-                let data = try Data(contentsOf: jURL)
-                let journal = try Repo.decodeJournal(data, identity: identity, tempDir: tempDir)
-                guard journal.format == 1,
-                      journal.generation == gen,
-                      journal.seq == seq else {
-                    throw S3Error.malformedResponse(
-                        "journal \(gen)/\(seq) identifies itself as \(journal.generation)/\(journal.seq) format \(journal.format)")
-                }
-                guard journal.prevHash == lastHash else {
-                    throw S3Error.malformedResponse(
-                        "journal \(gen)/\(seq) does not chain to its predecessor; refusing to take ownership")
-                }
-                index.apply(journal: journal)
-                guard requireHealthyIndex("replaying repository journal \(seq)") else { return false }
-                lastHash = Repo.sha256Hex(data)
-                applied += 1
-            }
+            try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+            let replay = try await repositoryReplay(client: client, identity: identity,
+                                                    step: 2, of: 3).run(in: scratch)
             attachProgress = WorkProgress(
                 title: "Finalizing local index", completed: 3, total: 3,
-                detail: "Saving the verified repository position…")
-            setRepoPosition(generation: gen, nextSeq: (seqs.max() ?? 0) + 1, lastHash: lastHash)
+                detail: "Saving the verified repository…")
+            // Nothing local has changed until this point.
+            try index.adopt(replay, destination: client.config.destinationID,
+                            tempDir: work.plaintext)
+            guard requireHealthyIndex("saving the reloaded repository") else { return false }
             try ensureRepoSalt()   // pre-salt repos: mint one now (rides the next checkpoint)
             repoConflict = nil
             pendingAttach = nil
@@ -1562,13 +1416,35 @@ final class BackupEngine: ObservableObject {
             attachProgress = WorkProgress(
                 title: "Repository loaded", completed: 3, total: 3,
                 detail: "\(Format.count(c.uploaded)) backed-up items")
-            attachStatus = "✓ Loaded \(Format.count(c.uploaded)) backed-up item\(c.uploaded == 1 ? "" : "s") (generation \(gen), \(applied) journal\(applied == 1 ? "" : "s")). This device now owns the journal chain."
+            let unconfirmed = try index.unconfirmedRecords().count
+            let unchecked = unconfirmed == 0 ? "" :
+                " \(Format.count(unconfirmed)) more \(unconfirmed == 1 ? "was" : "were") being repaired by an older version. They aren't counted, and are looked for in storage before the next checkpoint."
+            let recovered = replay.recovered == 0 ? "" :
+                " This includes changes from \(replay.recovered) journal\(replay.recovered == 1 ? "" : "s") that the newest checkpoint was missing. This only checks one generation back, so if an older version already built on an affected backup, some changes may still be missing. Restore scripts can't see the recovered changes until the next backup writes a new checkpoint. After that, scripts exported by version 0.2 or later can, so run a backup before relying on one."
+            attachStatus = "✓ Loaded \(Format.count(c.uploaded)) backed-up item\(c.uploaded == 1 ? "" : "s") (generation \(replay.position.generation ?? 0), \(replay.journals) journal\(replay.journals == 1 ? "" : "s")).\(recovered)\(unchecked) This device now owns the journal chain. Its next backup starts with a new checkpoint."
             appendLog(attachStatus!, .success)
             return true
         } catch {
-            attachStatus = "✗ \(error.localizedDescription)"
-            appendLog("Restore index from repository failed: \(error.localizedDescription)", .error)
+            let reason = DeviceLock.explains(error, protectedDataAvailable: canUsePlaintext)
+                ? DeviceLock.Locked().localizedDescription : error.localizedDescription
+            attachStatus = "✗ \(reason)"
+            appendLog("Reload from repository failed, and the local index wasn't changed: \(reason)", .error)
             return false
+        }
+    }
+
+    private func repositoryReplay(client: S3Client, identity: Age.Identity,
+                                  step: Int, of steps: Int) -> RepositoryReplay {
+        RepositoryReplay(client: client, identity: identity, work: work,
+                         canUsePlaintext: { self.canUsePlaintext }) { [weak self] number, total in
+            Task { @MainActor in
+                // Late updates must not bring back a finished progress bar.
+                guard let self, self.attachProgress != nil,
+                      self.attachProgress!.completed <= step else { return }
+                self.attachProgress = WorkProgress(
+                    title: "Replaying history", completed: step, total: steps,
+                    detail: "Journal \(number) of \(total)")
+            }
         }
     }
 
@@ -1604,79 +1480,16 @@ final class BackupEngine: ObservableObject {
             detail: "Finding and decrypting a checkpoint…")
         defer { attachProgress = nil }
         attachStatus = "Reading and chain-checking repository…"
-        let scratchDir = tempDir.appendingPathComponent("compare-\(UUID().uuidString)", isDirectory: true)
+        let scratchDir = work.plaintext.appendingPathComponent("compare-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: scratchDir) }
         do {
             try FileManager.default.createDirectory(at: scratchDir, withIntermediateDirectories: true)
-            let scratch = try BackupIndex(directory: scratchDir)
             guard let client = makeClient() else {
                 attachStatus = "✗ Storage configuration changed during comparison"; return
             }
-            let entries = try await listMetadata(client: client)
-            let byGen = Dictionary(grouping: entries, by: \.gen)
-            let candidates = byGen
-                .filter { $0.value.contains(where: { $0.seq == 0 }) }
-                .keys.sorted(by: >)
-            guard !candidates.isEmpty else {
-                attachStatus = "✗ No complete checkpoint found in this folder"; return
-            }
-
-            let encURL = scratchDir.appendingPathComponent("ckpt.age")
-            let dbURL = scratchDir.appendingPathComponent("ckpt.sqlite")
-            var selectedGeneration: Int?
-            var lastHash = ""
-            for candidate in candidates {
-                do {
-                    try? FileManager.default.removeItem(at: encURL)
-                    try? FileManager.default.removeItem(at: dbURL)
-                    try await client.getObject(
-                        key: client.fullKey(for: Repo.checkpointKey(gen: candidate)),
-                        to: encURL)
-                    lastHash = try Repo.sha256Hex(fileAt: encURL)
-                    try Age.decryptFile(at: encURL, to: dbURL, identity: identity)
-                    try scratch.importSnapshot(from: dbURL)
-                    if let error = scratch.databaseError { throw error }
-                    selectedGeneration = candidate
-                    break
-                } catch {
-                    appendLog("Comparison could not read checkpoint generation \(candidate) — trying the previous generation: \(error.localizedDescription)", .warning)
-                }
-            }
-            guard let gen = selectedGeneration else {
-                throw S3Error.malformedResponse("no checkpoint generation could be decrypted")
-            }
-
-            let seqs = byGen[gen]!.map(\.seq).filter { $0 > 0 }.sorted()
-            attachProgress = WorkProgress(
-                title: "Checking repository history", completed: 2, total: 4,
-                detail: seqs.isEmpty ? "No journals after the checkpoint" : "\(seqs.count) journals to validate")
-            if let maxSeq = seqs.last, seqs != Array(1...maxSeq) {
-                throw S3Error.malformedResponse(
-                    "generation \(gen) has a journal sequence gap; match cannot be trusted")
-            }
-            for seq in seqs {
-                attachStatus = "Chain-checking journal \(seq) of \(seqs.count)…"
-                attachProgress = WorkProgress(
-                    title: "Checking repository history", completed: 2, total: 4,
-                    detail: "Journal \(seq) of \(seqs.count)")
-                let jURL = scratchDir.appendingPathComponent("j\(seq).age")
-                try await client.getObject(key: client.fullKey(for: Repo.journalKey(gen: gen, seq: seq)), to: jURL)
-                let data = try Data(contentsOf: jURL)
-                let journal = try Repo.decodeJournal(data, identity: identity, tempDir: scratchDir)
-                guard journal.format == 1,
-                      journal.generation == gen,
-                      journal.seq == seq else {
-                    throw S3Error.malformedResponse(
-                        "journal \(gen)/\(seq) identifies itself as \(journal.generation)/\(journal.seq) format \(journal.format)")
-                }
-                guard journal.prevHash == lastHash else {
-                    throw S3Error.malformedResponse(
-                        "journal \(gen)/\(seq) does not chain to its predecessor; match cannot be trusted")
-                }
-                scratch.apply(journal: journal)
-                if let error = scratch.databaseError { throw error }
-                lastHash = Repo.sha256Hex(data)
-            }
+            let replay = try await repositoryReplay(client: client, identity: identity,
+                                                    step: 2, of: 4).run(in: scratchDir)
+            let scratch = replay.index
 
             attachStatus = "Enumerating Apple Photos…"
             attachProgress = WorkProgress(
@@ -1687,6 +1500,7 @@ final class BackupEngine: ObservableObject {
                 photos.comparisonRecords()
             }.value
             let repositoryRecords = scratch.allUploaded()
+            let unconfirmed = try scratch.unconfirmedRecords().count
             if let error = scratch.databaseError { throw error }
             let match = RepositoryLibraryMatcher.compare(
                 repository: repositoryRecords,
@@ -1698,22 +1512,19 @@ final class BackupEngine: ObservableObject {
                 title: "Checking backup files", completed: 4, total: 4,
                 detail: "Listing encrypted blobs from storage…")
             var blobs: [String: Int64] = [:]
-            var token: String? = nil
-            let objPfx = client.fullKey(for: "objects/")
-            repeat {
-                let page = try await client.listObjects(subPrefix: "objects/", continuationToken: token)
-                for o in page.objects where o.key.hasPrefix(objPfx) {
+            var pages = client.listing(subPrefix: "objects/")
+            while let page = try await pages.next() {
+                for o in page.objects {
                     // Last path component = the blob address, in both the
                     // flat and sharded (objects/ab/…) layouts.
                     if let addr = o.key.split(separator: "/").last {
                         blobs[String(addr)] = o.size
                     }
                 }
-                token = page.next
                 attachProgress = WorkProgress(
                     title: "Checking backup files", completed: 4, total: 4,
                     detail: "\(Format.count(blobs.count)) encrypted blobs listed")
-            } while token != nil
+            }
 
             // Deduplicated files: several library records may intentionally
             // share one content-addressed blob.
@@ -1731,7 +1542,9 @@ final class BackupEngine: ObservableObject {
             let allLibraryRecordsFound = match.repositoryCount > 0 && match.repositoryNotFound == 0
             let blobsHealthy = missingBlobs == 0 && wrongSizedBlobs == 0
             let headline: String
-            if allLibraryRecordsFound && blobsHealthy {
+            if allLibraryRecordsFound && blobsHealthy && unconfirmed > 0 {
+                headline = "⚠ Photos match, but some couldn't be checked"
+            } else if allLibraryRecordsFound && blobsHealthy {
                 headline = "✓ Repository matches this Photos library"
             } else if allLibraryRecordsFound {
                 headline = "⚠ Photos match, but repository files have problems"
@@ -1760,14 +1573,22 @@ final class BackupEngine: ObservableObject {
             if match.metadataMatches > 0 {
                 lines.append("• Metadata matches are best-effort; originals were not downloaded or hashed.")
             }
+            if unconfirmed > 0 {
+                lines.append("• \(Format.count(unconfirmed)) more item\(unconfirmed == 1 ? " was" : "s were") being repaired by an older version, and \(unconfirmed == 1 ? "isn't" : "aren't") included here. After a take-over or reload, they're looked for in storage before the next checkpoint.")
+            }
+            if replay.recovered > 0 {
+                lines.append("• The newest checkpoint is missing changes from \(replay.recovered) earlier journal\(replay.recovered == 1 ? "" : "s"). They're included here, but restore scripts can't see them. This only checks one generation back, so others may be missing. To let scripts exported by version 0.2 or later see the recovered changes, take over or reload this repository, then run a backup.")
+            }
             lines.append("This check is read-only. A match does not prove another device has stopped writing; retire the old writer before taking over.")
             attachProgress = WorkProgress(
                 title: "Comparison complete", completed: 4, total: 4,
                 detail: "\(Format.count(match.matchedCount)) of \(Format.count(match.repositoryCount)) active records found in Photos")
             attachStatus = lines.joined(separator: "\n")
         } catch {
-            attachStatus = "✗ \(error.localizedDescription)"
-            appendLog("Repository/Photos comparison failed: \(error.localizedDescription)", .error)
+            let reason = DeviceLock.explains(error, protectedDataAvailable: canUsePlaintext)
+                ? DeviceLock.Locked().localizedDescription : error.localizedDescription
+            attachStatus = "✗ \(reason)"
+            appendLog("Repository/Photos comparison failed: \(reason)", .error)
         }
     }
 
@@ -1775,7 +1596,7 @@ final class BackupEngine: ObservableObject {
     /// gated behind Face ID / passcode. Nil if storage isn't configured or auth
     /// fails. Without an on-device identity, the script carries a placeholder
     /// the user must fill with a secret key.
-    /// `includeSecrets: false` builds the prompting variant — no SECRET_KEY or
+    /// `includeSecrets: false` builds the prompting variant — no SECRET_KEY, SESSION_TOKEN or
     /// AGE_SECRET in the file, the script asks at run time — and therefore
     /// needs no biometric gate (the remaining contents identify the bucket but
     /// can't read it).
@@ -1832,20 +1653,17 @@ final class BackupEngine: ObservableObject {
         }
         do {
             var remote: [String: Int64] = [:]   // uuid → ciphertext size
-            var token: String? = nil
-            let objPfx = client.fullKey(for: "objects/")
-            repeat {
-                let page = try await client.listObjects(subPrefix: "objects/", continuationToken: token)
-                for o in page.objects where o.key.hasPrefix(objPfx) {
+            var pages = client.listing(subPrefix: "objects/")
+            while let page = try await pages.next() {
+                for o in page.objects {
                     // Last path component = blob address (flat or sharded layout).
                     if let addr = o.key.split(separator: "/").last { remote[String(addr)] = o.size }
                 }
-                token = page.next
                 verifyStatus = "Listing bucket… \(Format.count(remote.count)) blobs"
                 verifyProgress = WorkProgress(
                     title: "Listing storage", completed: remote.count, total: nil,
                     detail: "\(Format.count(remote.count)) encrypted blobs found")
-            } while token != nil
+            }
 
             let uploaded = index.allUploaded().filter { !$0.uuid.isEmpty }
             let deleted = index.deletedRecords().filter { !$0.uuid.isEmpty }
@@ -1928,6 +1746,7 @@ final class BackupEngine: ObservableObject {
     /// the repository is attached (initializing a virgin folder, or raising the
     /// attach prompt when the folder already holds a repository), then upload.
     func backUpNow() {
+        guard !demoMode else { return }
         guard runTask == nil, pipelineTask == nil, phase != .scanning, !verifying else { return }
         pipelineTask = Task { [weak self] in
             await self?.scan()
@@ -1948,6 +1767,7 @@ final class BackupEngine: ObservableObject {
     }
 
     func start() {
+        guard !demoMode else { return }
         guard runTask == nil else { return }
         guard requireHealthyIndex("starting a backup") else { return }
         guard repoConflict == nil, repoGeneration != nil else {
@@ -1990,12 +1810,14 @@ final class BackupEngine: ObservableObject {
         uploadLanes = Array(repeating: nil, count: concurrency)
         meter.reset()
         appendLog("Backup started.", .info)
+        // Doesn't hold up the backup, and leaves uploads in progress alone.
+        Task.detached { await client.cleanUpEarlierUploads() }
 
         let blobs = BlobStore(client: client, recipients: recipients,
                               identity: keyManager.exportSecret().flatMap { try? Age.Identity(bech32: $0) },
-                              tempDir: tempDir, saltHex: salt, shardedLayout: repoSharded,
+                              work: work, saltHex: salt, shardedLayout: repoSharded,
                               knownName: { [index] in index?.blobName(forPlaintextHash: $0) })
-        let processor = AssetProcessor(photos: photos, client: client, tempDir: tempDir,
+        let processor = AssetProcessor(photos: photos, client: client, work: work,
                                        blobs: blobs, allowHidden: settings.includeHidden)
 
         let draining = drainingTask
@@ -2016,6 +1838,7 @@ final class BackupEngine: ObservableObject {
     /// Resume is deliberately a repository operation, not just a task restart:
     /// re-check the single-writer chain before uploading another blob.
     func resume() {
+        guard !demoMode else { return }
         guard runTask == nil, pipelineTask == nil else { return }
         phase = .preparing
         activityDetail = "Checking the repository before resuming…"
@@ -2032,20 +1855,27 @@ final class BackupEngine: ObservableObject {
     }
 
     func pause() {
-        runTask?.cancel()
+        // Nothing to cancel if this is called again while the last run is
+        // still finishing, or in demo mode. That run must stay in
+        // `drainingTask`, or storage could be changed too soon.
         let draining = runTask
-        drainingTask = draining  // cancellation is cooperative; remember it so a
-        runTask = nil            // quick Resume waits for the old run to unwind
+        if let draining {
+            draining.cancel()
+            drainingTask = draining  // cancellation is cooperative; remember it so a
+            runTask = nil            // quick Resume waits for the old run to unwind
+        }
         phase = .paused
         waitingReason = nil
         uploadLanes.removeAll()
         appendLog("Paused.", .warning)
+        guard let draining else { return }
         Task { [weak self] in
-            await draining?.value
+            await draining.value
             await MainActor.run { [weak self] in
-                // If Resume already consumed this task it has set the property
-                // to nil; assigning nil again is harmless.
-                self?.drainingTask = nil
+                // After Resume and another Pause, this can be a newer run that
+                // hasn't finished. Clearing it would let storage be changed.
+                guard let self, self.drainingTask == draining else { return }
+                self.drainingTask = nil
             }
         }
     }
@@ -2195,6 +2025,7 @@ final class BackupEngine: ObservableObject {
             while inFlight.count < target, spawnNext() {}
             while let finished = await group.next() {
                 inFlight.remove(finished)
+                if postponedByLock.remove(finished) != nil { attempted.remove(finished) }
                 if Task.isCancelled { continue }                      // drain without refilling
                 // Circuit breaker: several consecutive transport failures means
                 // the endpoint died mid-run — stop cleanly instead of failing
@@ -2223,7 +2054,8 @@ final class BackupEngine: ObservableObject {
     /// cancelled. Returns false if cancelled while waiting.
     private func waitForFavorableConditions() async -> Bool {
         while !Task.isCancelled {
-            let reason = conditions.blockReason(for: settings)
+            let reason = canUsePlaintext ? conditions.blockReason(for: settings)
+                : "Waiting for the iPhone to be unlocked…"
             if reason == nil {
                 if waitingReason != nil { waitingReason = nil }
                 return true
@@ -2255,7 +2087,7 @@ final class BackupEngine: ObservableObject {
             uploaded.state = .uploading
             uploaded.uploadedAt = nil
             uploaded.lastError = forceUpload ? record.lastError : nil
-            index.upsert(uploaded)
+            index.saveKeepingHidden(uploaded)
             guard requireHealthyIndex("marking an upload in progress") else {
                 runAbortReason = "Local index failed; backup stopped before uploading more data."
                 endSlot(rid)
@@ -2293,9 +2125,8 @@ final class BackupEngine: ObservableObject {
             uploaded.plaintextHash = result.plaintextHash
             uploaded.ciphertextHash = result.ciphertextHash.isEmpty ? nil : result.ciphertextHash
             uploaded.journaled = false
-            index.upsert(uploaded)
-            index.markLocalSeen([rid])   // uploaded from this phone = seen here
-            guard requireHealthyIndex("recording a completed upload") else {
+            let isSaved = (try? index.recordUpload(uploaded, exportedAsHidden: result.isHidden)) != nil
+            guard requireHealthyIndex("recording a completed upload"), isSaved else {
                 runAbortReason = "Local index failed after upload; the unreferenced encrypted blob is safe to ignore, and backup has stopped."
                 endSlot(rid)
                 return
@@ -2332,6 +2163,19 @@ final class BackupEngine: ObservableObject {
             // URLSession surfaces task cancellation as URLError.cancelled, not
             // CancellationError — treat both as a quiet pause, not a failure.
             let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
+            // Before anything else is made of it: a locked phone can also make
+            // a photo look missing. Only try again in this run if it's still
+            // locked, as it'll wait for the unlock. Otherwise leave it for the
+            // next run, so a lasting error can't repeat endlessly.
+            let available = canUsePlaintext
+            if !cancelled, DeviceLock.explains(error, protectedDataAvailable: available) {
+                index.postpone(rid, lastError: record.lastError)
+                if !available { postponedByLock.insert(rid) }
+                endSlot(rid)
+                appendLog("\(record.filename.isEmpty ? "A file" : record.filename): \(DeviceLock.Locked().localizedDescription)", .info)
+                refreshCounts()
+                return
+            }
             if !cancelled, S3Client.isTransient(error) { consecutiveTransportFailures += 1 }
             // Permanent conditions must not retry forever: an asset with no
             // exportable resource (an edited Live Photo whose motion clip was

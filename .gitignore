@@ -14,3 +14,16 @@ SnapSiphon.xcodeproj/
 # Secrets — never commit real credentials or keys
 *.age
 key.txt
+
+# Fastlane and Ruby. Review details must never be in this public repository:
+# they are read from 1Password when they're needed.
+.bundle/
+vendor/bundle/
+fastlane/README.md
+fastlane/report.xml
+fastlane/Preview.html
+fastlane/metadata/review_information/
+*.ipa
+*.p8
+.env
+.env.*

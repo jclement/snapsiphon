@@ -30,14 +30,16 @@ struct MarkdownBlocks: View {
                     inline(text)
                 case .bullet(let text):
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text("•").foregroundStyle(Theme.teal)
+                        Text("•").foregroundStyle(Theme.teal).accessibilityHidden(true)
                         inline(text)
                     }
+                    .accessibilityElement(children: .combine)
                 case .numbered(let n, let text):
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Text("\(n).").monospacedDigit().foregroundStyle(Theme.teal)
                         inline(text)
                     }
+                    .accessibilityElement(children: .combine)
                 }
             }
         }

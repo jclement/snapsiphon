@@ -14,7 +14,10 @@ struct StorageSetupView: View {
     @State private var status: Status?
     @State private var askSaveAnyway: String?   // holds the failure message
 
-    enum Status { case saved, savedUntested }
+    enum Status { case saved, savedUntested, backupRunning }
+
+    /// A backup started after Save & Test was tapped, so nothing was saved.
+    private struct BackupRunning: Error {}
 
     var body: some View {
         ScrollView {
@@ -42,7 +45,7 @@ struct StorageSetupView: View {
                     VStack(alignment: .leading, spacing: 14) {
                         Text("Credentials").font(Theme.rounded(16, weight: .semibold)).foregroundStyle(Theme.textPrimary)
                         Text("Stored only in your device Keychain — never in a settings file or export.")
-                            .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                            .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         FieldRow(label: "Access key ID", text: $accessKeyID, mono: true)
                         FieldRow(label: "Secret access key", text: $secretKey, mono: true, secure: true)
                         FieldRow(label: "Session token (optional)", text: $sessionToken, mono: true, secure: true)
@@ -55,7 +58,7 @@ struct StorageSetupView: View {
 
                 if engine.isRunActive {
                     Text("A backup is running — pause it before changing storage, so journals and blobs can't split across two destinations.")
-                        .font(.system(size: 12)).foregroundStyle(.orange)
+                        .font(Theme.text(12)).foregroundStyle(.orange)
                 }
                 PrimaryButton(title: testing ? "Testing…" : "Save & Test",
                               systemImage: testing ? "hourglass" : "checkmark.seal",
@@ -82,6 +85,8 @@ struct StorageSetupView: View {
                     try commit()
                     status = .savedUntested
                     askSaveAnyway = nil
+                } catch is BackupRunning {
+                    showBackupRunning()
                 } catch {
                     askSaveAnyway = error.localizedDescription
                 }
@@ -110,13 +115,30 @@ struct StorageSetupView: View {
             try await client.testConnection()
             try commit()
             status = .saved
+            AccessibilityNotification.Announcement("Saved. Bucket reachable and credentials valid.").post()
+        } catch is BackupRunning {
+            showBackupRunning()
         } catch {
             // Nothing was saved — offer to save anyway (e.g. setting up offline).
             askSaveAnyway = error.localizedDescription
         }
     }
 
+    /// Not an offer to save anyway: that would fail the same way.
+    private func showBackupRunning() {
+        askSaveAnyway = nil
+        status = .backupRunning
+        AccessibilityNotification.Announcement(Self.backupRunningMessage).post()
+    }
+
+    private static let backupRunningMessage =
+        "Nothing was saved, because a backup is running. Try again when it has finished."
+
+    /// Not async, so no backup can start between the check and the last save.
     private func commit() throws {
+        // Checked again, as one can start while the connection is being
+        // tested or the alert is open.
+        guard !engine.isRunActive else { throw BackupRunning() }
         let old = engine.s3Config
         // Persist the secret atomically first. If Keychain rejects it, leave
         // the active destination untouched and surface the failure.
@@ -150,11 +172,14 @@ struct StorageSetupView: View {
             switch status {
             case .saved:
                 Label("Saved — bucket reachable and credentials valid.", systemImage: "checkmark.circle.fill")
-                    .font(.system(size: 13)).foregroundStyle(.green)
+                    .font(Theme.text(13)).foregroundStyle(.green)
+            case .backupRunning:
+                Label(Self.backupRunningMessage, systemImage: "exclamationmark.circle.fill")
+                    .font(Theme.text(13)).foregroundStyle(.orange)
             case .savedUntested:
                 Label("Saved without a successful connection test — backups will keep retrying, but double-check the settings.",
                       systemImage: "exclamationmark.circle.fill")
-                    .font(.system(size: 13)).foregroundStyle(.orange)
+                    .font(Theme.text(13)).foregroundStyle(.orange)
             }
         }
     }
@@ -192,8 +217,7 @@ struct StorageSetupView: View {
 
     private var providerCheatSheet: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("PROVIDER CHEAT SHEET").font(Theme.mono(11, weight: .medium)).tracking(1.5)
-                .foregroundStyle(Theme.teal)
+            GroupCaption("Provider cheat sheet")
             Card {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(Self.hints) { hint in
@@ -203,7 +227,7 @@ struct StorageSetupView: View {
                             Text("endpoint \(hint.endpoint) · region \(hint.region) · path-style \(hint.pathStyle)")
                                 .font(Theme.mono(11)).foregroundStyle(Theme.teal)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Text(hint.note).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                            Text(hint.note).font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         }
                         .padding(.vertical, 8)
                         if hint.id != Self.hints.last?.id {
@@ -212,7 +236,7 @@ struct StorageSetupView: View {
                     }
                     Divider().overlay(Theme.hairline)
                     Text("Bucket name contains a dot? Turn path-style on for AWS and Wasabi — bucket.s3.region.amazonaws.com fails the wildcard TLS certificate.")
-                        .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                        .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         .padding(.vertical, 8)
                 }
             }
@@ -223,8 +247,7 @@ struct StorageSetupView: View {
 
     private var bucketGuidance: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("SETTING UP A GOOD BUCKET").font(Theme.mono(11, weight: .medium)).tracking(1.5)
-                .foregroundStyle(Theme.teal)
+            GroupCaption("Setting up a good bucket")
             Card {
                 VStack(alignment: .leading, spacing: 10) {
                     guidanceRow("lock.shield.fill", .green,
@@ -242,8 +265,9 @@ struct StorageSetupView: View {
 
     private func guidanceRow(_ icon: String, _ color: Color, _ text: String) -> some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: icon).font(.system(size: 14)).foregroundStyle(color).frame(width: 20)
-            Text(text).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+            Image(systemName: icon).font(Theme.text(14)).foregroundStyle(color).frame(minWidth: 20)
+                .accessibilityHidden(true)
+            Text(text).font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
         }
     }
 }

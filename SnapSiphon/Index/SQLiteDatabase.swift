@@ -71,6 +71,47 @@ final class SQLiteDatabase {
         }
     }
 
+    /// Run `body` so that whatever it commits survives power loss, not just
+    /// the app being killed. The usual NORMAL mode may drop the newest commits
+    /// if the phone dies. Must be called outside any transaction, because
+    /// SQLite ignores these pragmas inside one.
+    func durably<T>(_ body: () throws -> T) throws -> T {
+        try execThrowing("PRAGMA fullfsync = ON;")
+        try execThrowing("PRAGMA synchronous = FULL;")
+        defer {
+            exec("PRAGMA synchronous = NORMAL;")
+            exec("PRAGMA fullfsync = OFF;")
+        }
+        return try body()
+    }
+
+    /// Run `body` in a transaction: all of it applies, or none of it.
+    func transaction<T>(_ body: () throws -> T) throws -> T {
+        try execThrowing("BEGIN IMMEDIATE;")
+        do {
+            let result = try body()
+            try execThrowing("COMMIT;")
+            return result
+        } catch {
+            // Preserve the original failure even if rollback also fails.
+            try? execThrowing("ROLLBACK;")
+            throw error
+        }
+    }
+
+    /// Run work on another file through this connection. If that fails (the
+    /// phone is locked, for example), it says nothing about this database, so
+    /// it mustn't stick.
+    func withoutStickingErrors<T>(_ body: () throws -> T) throws -> T {
+        let before = lastError
+        do {
+            return try body()
+        } catch {
+            lastError = before
+            throw error
+        }
+    }
+
     /// A successful, explicit index rebuild is the one operation allowed to
     /// recover this connection from a sticky error. Callers must only use this
     /// after every statement in the rebuild has completed successfully.

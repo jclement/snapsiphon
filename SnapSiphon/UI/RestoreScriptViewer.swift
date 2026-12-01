@@ -81,7 +81,7 @@ enum PythonHighlighter {
     private static let baseColor = Theme.textPrimary
     private static let commentColor = Color(red: 0.45, green: 0.55, blue: 0.48)
     private static let stringColor = Color.orange.opacity(0.9)
-    private static let keywordColor = Theme.violet
+    private static let keywordColor = Theme.violetText
     private static let numberColor = Theme.teal
 
     private static let tokenRegex = try! NSRegularExpression(

@@ -1,34 +1,5 @@
 import SwiftUI
 
-/// A compact stat tile: big number, small label, optional icon + accent.
-struct StatTile: View {
-    let value: String
-    let label: String
-    var systemImage: String? = nil
-    var accent: Color = Theme.teal
-
-    var body: some View {
-        Card(padding: 14) {
-            VStack(alignment: .leading, spacing: 6) {
-                if let systemImage {
-                    Image(systemName: systemImage)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(accent)
-                }
-                Text(value)
-                    .font(Theme.rounded(24, weight: .bold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .minimumScaleFactor(0.6)
-                    .lineLimit(1)
-                Text(label.uppercased())
-                    .font(Theme.mono(10, weight: .medium))
-                    .tracking(1)
-                    .foregroundStyle(Theme.textSecondary)
-            }
-        }
-    }
-}
-
 /// A compact gauge: icon + big value + small caption, in a pill. Used in rows
 /// on the dashboard to nerd out on live metrics.
 struct GaugePill: View {
@@ -36,11 +7,14 @@ struct GaugePill: View {
     let value: String
     let caption: String
     var accent: Color = Theme.teal
+    /// What VoiceOver says when the visible text is abbreviated ("eta", "4m").
+    var spokenCaption: String? = nil
+    var spokenValue: String? = nil
 
     var body: some View {
         VStack(spacing: 4) {
             Image(systemName: systemImage)
-                .font(.system(size: 13, weight: .semibold))
+                .font(Theme.text(13, weight: .semibold))
                 .foregroundStyle(accent)
             Text(value)
                 .font(Theme.mono(15, weight: .bold))
@@ -55,6 +29,11 @@ struct GaugePill: View {
         .padding(.vertical, 11)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.surface))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(Theme.hairline, lineWidth: 1))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(spokenCaption ?? caption)
+        .accessibilityValue(spokenValue ?? (value == "—" ? "Not available" : value))
+        // VoiceOver reads the current value when asked instead of on every tick.
+        .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
@@ -136,6 +115,8 @@ struct MediaBackupRing: View {
             let rOuter = (side - outerWidth) / 2
             let rInner = rOuter - outerWidth / 2 - 11 - innerWidth / 2
             let center = CGPoint(x: geo.size.width / 2, y: geo.size.height / 2)
+            // Widest the label can be without touching the donut, at any text size.
+            let labelWidth = max(0, (rInner - innerWidth / 2) * 2 * 0.78)
             ZStack {
                 Canvas { ctx, _ in
                     drawInner(ctx, center: center, radius: rInner)
@@ -150,8 +131,17 @@ struct MediaBackupRing: View {
                         .font(Theme.mono(10, weight: .medium)).tracking(1.5)
                         .foregroundStyle(Theme.textSecondary)
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.3)
+                .frame(maxWidth: labelWidth, maxHeight: labelWidth)
+                // Centred on the same point as the rings, which the Canvas draws itself.
+                .position(center)
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Backup progress")
+        .accessibilityValue("\(centerTitle) backed up")
+        .accessibilityAddTraits(.updatesFrequently)
     }
 
     private let top = -Double.pi / 2
@@ -208,6 +198,25 @@ struct UploadRow: View {
     let progress: Double
     let kind: MediaKind          // lane color = donut segment color
     var phase: AssetProcessor.Phase = .uploading
+    /// A lane waiting for its next file: there is nothing to report but that.
+    var isIdle = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var spokenPhase: String {
+        switch phase {
+        case .exporting: return "Getting from Photos"
+        case .encrypting: return "Encrypting"
+        case .uploading: return "Uploading"
+        }
+    }
+
+    private var spokenValue: String {
+        let percent = Int((max(0, min(progress, 1)) * 100).rounded())
+        let size = byteSize > 0 ? ", \(Format.bytes(byteSize))" : ""
+        return "\(spokenPhase), \(percent) percent\(size)"
+    }
 
     private var phaseIcon: (name: String, color: Color) {
         switch phase {
@@ -220,62 +229,41 @@ struct UploadRow: View {
     }
 
     var body: some View {
-        ZStack(alignment: .leading) {
+        HStack(spacing: 8) {
+            Image(systemName: phaseIcon.name)
+                .font(Theme.text(11))
+                .foregroundStyle(phaseIcon.color)
+                .frame(minWidth: 15)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+            AdaptiveStack(spacing: typeSize.isAccessibilitySize ? 2 : 8) {
+                Text(filename)
+                    .font(Theme.mono(12)).foregroundStyle(Theme.textPrimary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .minimumScaleFactor(typeSize.isAccessibilitySize ? 0.6 : 1)
+                if !typeSize.isAccessibilitySize { Spacer(minLength: 6) }
+                Text(byteSize > 0 ? Format.bytes(byteSize) : "—")
+                    .font(Theme.mono(11)).foregroundStyle(Theme.textSecondary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 4)
+        .frame(minHeight: 32)
+        .background(alignment: .leading) {
             GeometryReader { geo in
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
                     .fill(kind.color.opacity(0.30))
                     .frame(width: max(6, geo.size.width * max(0, min(progress, 1))))
-                    .animation(.linear(duration: 0.25), value: progress)
+                    .animation(reduceMotion ? nil : .linear(duration: 0.25), value: progress)
             }
-            HStack(spacing: 8) {
-                Image(systemName: phaseIcon.name)
-                    .font(.system(size: 11))
-                    .foregroundStyle(phaseIcon.color)
-                    .frame(width: 15)
-                    .contentTransition(.symbolEffect(.replace))
-                Text(filename)
-                    .font(Theme.mono(12)).foregroundStyle(Theme.textPrimary)
-                    .lineLimit(1).truncationMode(.middle)
-                Spacer(minLength: 6)
-                Text(byteSize > 0 ? Format.bytes(byteSize) : "—")
-                    .font(Theme.mono(11)).foregroundStyle(Theme.textSecondary)
-            }
-            .padding(.horizontal, 11)
         }
-        .frame(height: 32)
         .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.surfaceHi))
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(Theme.hairline, lineWidth: 1))
-    }
-}
-
-/// A circular progress ring with a centred label — the dashboard hero.
-struct ProgressRing: View {
-    let progress: Double        // 0…1
-    let centerTitle: String
-    let centerSubtitle: String
-
-    var body: some View {
-        ZStack {
-            Circle()
-                .stroke(Theme.surfaceHi, lineWidth: 16)
-            Circle()
-                .trim(from: 0, to: max(0.001, min(progress, 1)))
-                .stroke(Theme.brandGradient,
-                        style: StrokeStyle(lineWidth: 16, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-                .animation(.easeInOut(duration: 0.5), value: progress)
-            VStack(spacing: 2) {
-                Text(centerTitle)
-                    .font(Theme.rounded(40, weight: .bold))
-                    .foregroundStyle(Theme.textPrimary)
-                    .contentTransition(.numericText())
-                Text(centerSubtitle.uppercased())
-                    .font(Theme.mono(11, weight: .medium))
-                    .tracking(1.5)
-                    .foregroundStyle(Theme.textSecondary)
-            }
-        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(isIdle ? "Idle upload lane" : filename)
+        .accessibilityValue(isIdle ? "" : spokenValue)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 }
 
@@ -286,22 +274,28 @@ struct SliderRow: View {
     @Binding var value: Double
     let range: ClosedRange<Double>
     var step: Double = 1
+    /// Spoken value for symbols and abbreviations ("∞", "30d"). Defaults to `valueLabel`.
+    var spokenValue: ((Double) -> String)? = nil
     let valueLabel: (Double) -> String
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            AdaptiveStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(Theme.rounded(16, weight: .medium)).foregroundStyle(Theme.textPrimary)
-                    Text(subtitle).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                    Text(subtitle).font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                 }
                 Spacer()
                 Text(valueLabel(value))
                     .font(Theme.mono(14, weight: .semibold))
                     .foregroundStyle(Theme.teal)
             }
+            .accessibilityHidden(true)   // the slider itself carries all of this
             Slider(value: $value, in: range, step: step)
                 .tint(Theme.teal)
+                .accessibilityLabel(title)
+                .accessibilityValue((spokenValue ?? valueLabel)(value))
+                .accessibilityHint(subtitle)
         }
     }
 }
@@ -315,10 +309,12 @@ struct ToggleRow: View {
         Toggle(isOn: $isOn) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(Theme.rounded(16, weight: .medium)).foregroundStyle(Theme.textPrimary)
-                Text(subtitle).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                Text(subtitle).font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
             }
         }
         .tint(Theme.teal)
+        .accessibilityLabel(title)
+        .accessibilityHint(subtitle)
     }
 }
 
@@ -350,6 +346,7 @@ struct FieldRow: View {
             Text(label.uppercased())
                 .font(Theme.mono(10, weight: .medium)).tracking(1)
                 .foregroundStyle(Theme.textSecondary)
+                .accessibilityHidden(true)   // the field below is labelled with it
             Group {
                 if secure {
                     SecureField(placeholder, text: $text)
@@ -357,13 +354,72 @@ struct FieldRow: View {
                     TextField(placeholder, text: $text)
                 }
             }
-            .font(mono ? Theme.mono(14) : .system(size: 15))
+            .font(mono ? Theme.mono(14) : Theme.text(15))
             .foregroundStyle(Theme.textPrimary)
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
+            .accessibilityLabel(label)
             .padding(12)
             .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surfaceHi))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.hairline, lineWidth: 1))
         }
+    }
+}
+
+/// A link to a setup screen, showing whether it's done. Problems inside that
+/// screen appear here as `warning`.
+struct SetupRow: View {
+    let icon: String
+    let title: String
+    var subtitle: String? = nil
+    let ok: Bool
+    var warning: String? = nil
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    var body: some View {
+        Card {
+            if typeSize.isAccessibilitySize {
+                // Icons above the text, so words get the full width and don't
+                // break in the middle.
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 14) { leadingIcon; Spacer(); statusIcon; chevron }
+                    labels
+                }
+            } else {
+                HStack(spacing: 14) { leadingIcon; labels; Spacer(); statusIcon; chevron }
+            }
+        }
+    }
+
+    private var leadingIcon: some View {
+        Image(systemName: icon).font(Theme.text(18)).foregroundStyle(Theme.teal)
+            .frame(minWidth: 28)
+            .accessibilityHidden(true)
+    }
+
+    private var labels: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(Theme.rounded(16, weight: .semibold)).foregroundStyle(Theme.textPrimary)
+            if let subtitle {
+                Text(subtitle).font(Theme.text(13)).foregroundStyle(Theme.textSecondary)
+                    .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+            }
+            if let warning {
+                Text(warning).font(Theme.text(12)).foregroundStyle(.orange)
+            }
+        }
+        .multilineTextAlignment(.leading)
+    }
+
+    private var statusIcon: some View {
+        Image(systemName: warning != nil ? "exclamationmark.triangle.fill"
+                                         : ok ? "checkmark.circle.fill" : "circle.dashed")
+            .foregroundStyle(warning != nil ? .orange : ok ? .green : Theme.textTertiary)
+            .accessibilityLabel(warning != nil ? "Needs attention" : ok ? "Set up" : "Not set up")
+    }
+
+    private var chevron: some View {
+        Image(systemName: "chevron.right").font(Theme.text(13)).foregroundStyle(Theme.textTertiary)
+            .accessibilityHidden(true)
     }
 }

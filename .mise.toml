@@ -1,27 +1,112 @@
+# Releases: start with RELEASING.md. Only these tasks use Ruby 3.3.11, so build
+# and test don't need it. `raw` connects them straight to the terminal, so they
+# can ask questions.
+
 [tasks.release]
-description = "Cut a release from clean main: choose a tag-derived version, archive, upload to TestFlight, tag, and push"
-run = "scripts/release.sh"
+description = "TestFlight: test, choose a version, archive, upload, then tag and push (Jeff only)"
+tools.ruby = "3.3.11"
+raw = true
+run = "ruby tools/release/release.rb testflight"
+
+[tasks."release:check"]
+description = "Check everything that doesn't need Apple or 1Password, and list every problem (changes nothing)"
+tools.ruby = "3.3.11"
+raw = true
+run = "ruby tools/release/release.rb check"
+
+[tasks."release:status"]
+description = "Show the app, versions, builds and any leftover purchases in App Store Connect (read-only; needs 1Password)"
+tools.ruby = "3.3.11"
+raw = true
+run = "ruby tools/release/release.rb status"
+
+[tasks."release:listing"]
+description = "Upload the listing text and screenshots only, after showing the changes (Jeff only)"
+tools.ruby = "3.3.11"
+raw = true
+run = "bundle exec fastlane listing"
+
+[tasks."release:store"]
+description = "Prepare an App Store version: checks, tests, build, listing, review details and tag. NEVER submits (Jeff only)"
+tools.ruby = "3.3.11"
+raw = true
+usage = 'arg "[version]" help="X.Y.Z. Leave it out to finish a release, reuse the TestFlight build of this commit, or choose" default=""'
+run = 'bundle exec fastlane store "version:$usage_version"'
+
+[tasks."release:submit"]
+description = "Submit the prepared version to App Review. Asks you to type the version (Jeff only)"
+tools.ruby = "3.3.11"
+raw = true
+run = "ruby tools/release/release.rb submit"
+
+[tasks."release:deps"]
+description = "Install the locked Fastlane version (once, or after Gemfile.lock changes)"
+tools.ruby = "3.3.11"
+run = "bundle install"
+
+[tasks."release:lanes"]
+description = "Check that the Fastlane lanes load (doesn't contact Apple)"
+tools.ruby = "3.3.11"
+run = "bundle exec fastlane lanes"
+
+[tasks."release:scan"]
+description = "Look for keys and private details in the files and unpushed commits"
+tools.ruby = "3.3.11"
+run = "ruby tools/release/release.rb scan"
+
+[tasks."release:test"]
+description = "Test the release tools with fakes (never contacts Apple or 1Password)"
+tools.ruby = "3.3.11"
+run = "ruby tools/release/test/all.rb"
+
+[tasks."release:test:guards"]
+description = "Remove each release protection in a temporary copy, and check that a test notices (slow)"
+tools.ruby = "3.3.11"
+run = "ruby tools/release/test/guards.rb"
 
 [tasks.generate]
 description = "Regenerate SnapSiphon.xcodeproj from project.yml (XcodeGen)"
 run = "xcodegen generate"
 
+# build and test always regenerate the project. An old one leaves out files added
+# since, such as by a merge, so new tests could be skipped without anyone noticing.
+
 [tasks.build]
 description = "Compile the app for the iOS Simulator (no signing needed)"
 run = """
-[ -d SnapSiphon.xcodeproj ] || xcodegen generate
+xcodegen generate --quiet
 xcodebuild -project SnapSiphon.xcodeproj -scheme SnapSiphon \
   -destination 'generic/platform=iOS Simulator' -quiet build CODE_SIGNING_ALLOWED=NO
 """
 
 [tasks.test]
-description = "Run the SnapSiphonTests unit suite on an iPhone simulator, non-interactive"
+description = "Run the unit suite on an iPhone simulator, then real exported restore scripts on the buckets it saved (needs `age` or Python cryptography)"
+# `check` would otherwise run this alongside `build`, and two xcodebuilds in one
+# DerivedData folder fail with "database is locked".
+wait_for = ["build"]
 run = """
-[ -d SnapSiphon.xcodeproj ] || xcodegen generate
+xcodegen generate --quiet
+fixtures=$(mktemp -d)
+trap 'rm -rf "${fixtures:?}"' EXIT
+TEST_RUNNER_SNAPSIPHON_FIXTURES="$fixtures" \
 xcodebuild -project SnapSiphon.xcodeproj -scheme SnapSiphon \
   -destination 'platform=iOS Simulator,name=iPhone 17' -quiet test CODE_SIGNING_ALLOWED=NO
+scripts/check-restore.py "$fixtures"
 """
 
 [tasks.check]
 description = "build + test — the gate before claiming work is done"
 depends = ["build", "test"]
+
+[tasks.screenshots]
+description = "Retake the final App Store screenshots: capture from demo data, then add captions (look at every image)"
+tools.ruby = "3.3.11"
+run = "tools/screenshots/make.sh"
+
+[tasks."screenshots:web"]
+description = "Make website copies of the final screenshots, with alt text, in build/web-screenshots"
+run = "xcrun swift tools/screenshots/compose.swift web"
+
+[tasks."screenshots:layouts"]
+description = "Capture large-text and small-phone layouts to check: mise run screenshots:layouts <folder> (don't commit them)"
+run = "scripts/screenshots.sh --check"

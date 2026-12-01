@@ -33,7 +33,7 @@ struct BlobStore {
     /// Lets an existing blob be proven good by decrypting it. nil on a phone
     /// that only holds public recipients.
     let identity: Age.Identity?
-    let tempDir: URL
+    let work: WorkFolders
     let saltHex: String
     let shardedLayout: Bool
     /// Name the index already uses for this plaintext hash, if any. Keeps new
@@ -93,7 +93,7 @@ struct BlobStore {
                                   onRetry: ((Int, Swift.Error) -> Void)?,
                                   progress: @escaping (Double) -> Void) async throws -> Stored {
         let primary = primaryName(for: record, plainHash: plainHash)
-        let encryptedURL = tempDir.appendingPathComponent("\(UUID().uuidString).age")
+        let encryptedURL = work.encrypted.appendingPathComponent("\(UUID().uuidString).age")
         defer { try? FileManager.default.removeItem(at: encryptedURL) }
         var digests: AssetProcessor.EncryptDigests?
 
@@ -104,12 +104,18 @@ struct BlobStore {
             if !isPrimary && name == primary { continue }
             let key = client.fullKey(for: Repo.objectKey(uuid: name, sharded: shardedLayout))
 
-            func adopted(_ blob: ProvenBlob) -> Stored {
+            // Our own ciphertext at the key means this upload did write it,
+            // and rows sharing the blob need its new hash.
+            func adopted(_ blob: ProvenBlob, uploadedHash: String? = nil) -> Stored {
                 Stored(uuid: name, encryptedBytes: blob.size, plaintextHash: plainHash,
-                       ciphertextHash: blob.ciphertextHash, alreadyPresent: true,
+                       ciphertextHash: blob.ciphertextHash,
+                       alreadyPresent: blob.ciphertextHash != uploadedHash,
                        replacedUUID: isPrimary ? nil : primary)
             }
 
+            // Before looking, so an upload that was paused or interrupted can't
+            // land after we've decided the file isn't there.
+            try await client.settleEarlierUploads(to: key)
             if let remote = try await S3Client.withRetries(onRetry: onRetry, {
                 try await client.headObject(key: key)
             }) {
@@ -142,23 +148,16 @@ struct BlobStore {
             do {
                 // The encrypted file stays on disk, so a retry costs no
                 // re-export or re-encrypt.
-                try await S3Client.withRetries(onRetry: onRetry) {
-                    try await client.putObject(fileURL: encryptedURL, key: key,
-                                               contentType: "application/age",
-                                               contentMD5: sealed.ciphertextMD5Base64,
-                                               bytesPerSecond: bytesPerSecond,
-                                               progress: progress)
-                }
-            } catch let refusal where S3Client.mayMeanOccupied(refusal) {
-                // Nothing there means a real permission or quota failure:
-                // report that, not a guess about immutability.
-                guard (try? await client.headObject(key: key)) != nil else { throw refusal }
-                if let blob = try await provenBlob(key: key, plainHash: plainHash,
-                                                   uploadedHash: sealed.ciphertextSHA256,
-                                                   onRetry: onRetry) {
-                    return adopted(blob)
-                }
-                continue
+                try await client.uploadObject(fileURL: encryptedURL, key: key,
+                                              contentType: "application/age",
+                                              contentMD5: sealed.ciphertextMD5Base64,
+                                              bytesPerSecond: bytesPerSecond,
+                                              onRetry: onRetry, progress: progress)
+            } catch {
+                guard let blob = try await blobStored(despite: error, key: key, plainHash: plainHash,
+                                                      uploadedHash: sealed.ciphertextSHA256,
+                                                      onRetry: onRetry) else { continue }
+                return adopted(blob, uploadedHash: sealed.ciphertextSHA256)
             }
             let size = try FileManager.default
                 .attributesOfItem(atPath: encryptedURL.path)[.size] as? Int64
@@ -180,6 +179,45 @@ struct BlobStore {
         return knownName(plainHash) ?? Repo.blobName(saltHex: saltHex, plaintextHash: plainHash)
     }
 
+    /// Settle a failed upload by looking at the key, when the failure could
+    /// mean our bytes are stored or another object holds the address. Returns
+    /// the proven blob, or nil when the address is taken by something
+    /// unusable. Otherwise throws the original failure: with nothing at the
+    /// key, that's a real permission, quota or network problem.
+    private func blobStored(despite failure: Error, key: String, plainHash: String,
+                            uploadedHash: String,
+                            onRetry: ((Int, Swift.Error) -> Void)?) async throws -> ProvenBlob? {
+        let unconfirmed = failure as? UnconfirmedUpload
+        let cause = unconfirmed?.cause ?? failure
+        let refused = S3Client.mayMeanOccupied(cause)
+        guard refused || unconfirmed != nil else { throw cause }
+        if Task.isCancelled {
+            // Return straight away so pausing is quick. Nothing is recorded as
+            // stored, so the next run starts by looking at the key.
+            if let unconfirmed { client.abandonUpload(unconfirmed.upload) }
+            throw cause
+        }
+
+        let head: S3Client.ObjectHead?
+        do {
+            head = try await S3Client.withRetries(onRetry: onRetry) {
+                try await client.headObject(key: key)
+            }
+        } catch {
+            throw cause   // couldn't look; the upload stays on record for the next run
+        }
+        if let unconfirmed { client.abandonUpload(unconfirmed.upload) }
+        guard head != nil else { throw cause }
+        if let blob = try await provenBlob(key: key, plainHash: plainHash,
+                                           uploadedHash: uploadedHash, onRetry: onRetry) {
+            return blob
+        }
+        // Only a refusal says the address is taken. After any other failure,
+        // replacing the object here may still work next time.
+        guard refused else { throw cause }
+        return nil
+    }
+
     private struct ProvenBlob {
         let ciphertextHash: String
         let size: Int64
@@ -193,8 +231,8 @@ struct BlobStore {
                             onRetry: ((Int, Swift.Error) -> Void)?) async throws -> ProvenBlob? {
         if uploadedHash == nil && identity == nil { return nil }
         let token = UUID().uuidString
-        let blobURL = tempDir.appendingPathComponent("\(token).check.age")
-        let plainURL = tempDir.appendingPathComponent("\(token).check.orig")
+        let blobURL = work.encrypted.appendingPathComponent("\(token).check.age")
+        let plainURL = work.plaintext.appendingPathComponent("\(token).check.orig")
         defer {
             try? FileManager.default.removeItem(at: blobURL)
             try? FileManager.default.removeItem(at: plainURL)

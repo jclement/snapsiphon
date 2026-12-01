@@ -23,6 +23,10 @@ enum Repo {
 
     // MARK: Naming
 
+    // Numbers are padded to six digits, but can be longer. Always compare them
+    // as numbers, never as text. %ld matters: %d would drop the high bits of
+    // a large one.
+
     /// Blob keys: flat (`objects/<addr>`) for repositories created before
     /// sharding existed, or sharded (`objects/ab/<addr>`) for new ones. Object
     /// stores don't care either way (flat namespace); sharding exists for
@@ -34,10 +38,10 @@ enum Repo {
     static func objectKey(uuid: String, sharded: Bool) -> String {
         sharded ? "objects/\(uuid.prefix(2))/\(uuid)" : "objects/\(uuid)"
     }
-    static func generationDir(_ gen: Int) -> String { String(format: "checkpoints/%06d", gen) }
+    static func generationDir(_ gen: Int) -> String { String(format: "checkpoints/%06ld", gen) }
     static func checkpointKey(gen: Int) -> String { "\(generationDir(gen))/checkpoint.age" }
     static func journalKey(gen: Int, seq: Int) -> String {
-        String(format: "%@/journal%06d.age", generationDir(gen), seq)
+        String(format: "%@/journal%06ld.age", generationDir(gen), seq)
     }
 
     /// Parse "checkpoints/000002/journal000003.age" → (gen 2, seq 3);
@@ -49,6 +53,24 @@ enum Repo {
         guard parts[2].hasPrefix("journal"), parts[2].hasSuffix(".age"),
               let seq = Int(parts[2].dropFirst("journal".count).dropLast(".age".count)) else { return nil }
         return (gen, seq)
+    }
+
+    /// One place in the metadata chain. `seq` 0 is the generation's
+    /// checkpoint; journals count from 1. Ordered as the chain is written.
+    struct Slot: Codable, Hashable, Comparable {
+        var gen: Int
+        var seq: Int
+
+        var key: String {
+            seq == 0 ? Repo.checkpointKey(gen: gen) : Repo.journalKey(gen: gen, seq: seq)
+        }
+
+        /// Where the chain stands once this slot holds a file with this hash.
+        func positionAfter(hash: String) -> ChainPosition {
+            ChainPosition(generation: gen, nextSeq: seq + 1, lastHash: hash)
+        }
+
+        static func < (a: Slot, b: Slot) -> Bool { (a.gen, a.seq) < (b.gen, b.seq) }
     }
 
     // MARK: Journal model
@@ -162,11 +184,11 @@ enum Repo {
         return try Age.encrypt(try encoder.encode(journal), to: recipients)
     }
 
-    static func decodeJournal(_ ciphertext: Data, identity: Age.Identity, tempDir: URL) throws -> Journal {
+    static func decodeJournal(_ ciphertext: Data, identity: Age.Identity, work: WorkFolders) throws -> Journal {
         // Journals are small; still reuse the streaming file decryptor for a
         // single verified code path.
-        let src = tempDir.appendingPathComponent("jr-\(UUID().uuidString).age")
-        let dst = tempDir.appendingPathComponent("jr-\(UUID().uuidString).json")
+        let src = work.encrypted.appendingPathComponent("jr-\(UUID().uuidString).age")
+        let dst = work.plaintext.appendingPathComponent("jr-\(UUID().uuidString).json")
         defer {
             try? FileManager.default.removeItem(at: src)
             try? FileManager.default.removeItem(at: dst)

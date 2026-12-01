@@ -9,7 +9,7 @@ options:
 settings:
   base:
     # Dev defaults — real releases override these at build time via
-    # scripts/release.sh (`mise run release`), which derives choices from tags
+    # tools/release (`mise run release`), which derives choices from tags
     # and injects the selected semver,
     # a timestamp build id, and the git hash without dirtying the tree.
     MARKETING_VERSION: "0.0.0"
@@ -38,7 +38,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: ca.straybits.snapsiphon
         INFOPLIST_FILE: SnapSiphon/Resources/Info.plist
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-        TARGETED_DEVICE_FAMILY: "1,2"
+        TARGETED_DEVICE_FAMILY: "1"   # iPhone only
         SUPPORTS_MACCATALYST: NO
         ENABLE_PREVIEWS: YES
         SWIFT_EMIT_LOC_STRINGS: YES
@@ -62,11 +62,6 @@ schemes:
         SnapSiphon: all
     run:
       config: Debug
-      # Local StoreKit testing: Debug runs use the bundled .storekit catalog,
-      # so the premium purchase works in the simulator / Xcode with no App
-      # Store Connect, sandbox account, or network. TestFlight/App Store
-      # builds ignore this and hit the real store.
-      storeKitConfiguration: SnapSiphon/Config/StoreKit.storekit
     test:
       config: Debug
       gatherCoverageData: true

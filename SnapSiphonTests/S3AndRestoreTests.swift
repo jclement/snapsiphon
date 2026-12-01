@@ -38,6 +38,59 @@ final class S3AndRestoreTests: XCTestCase {
         ) == true)
     }
 
+    /// The checker the fake bucket uses has to be right itself, so it's
+    /// tested against AWS's published example, then against altered requests.
+    func testSignatureCheckerAgreesWithAWS() throws {
+        let secret = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        var request = URLRequest(url: try XCTUnwrap(URL(string: "https://examplebucket.s3.amazonaws.com/test.txt")))
+        request.httpMethod = "GET"
+        request.allHTTPHeaderFields = [
+            "Range": "bytes=0-9",
+            "x-amz-date": "20130524T000000Z",
+            "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "Authorization": "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41",
+        ]
+        XCTAssertNil(SigV4Checker.problem(with: request, secret: secret))
+        XCTAssertNotNil(SigV4Checker.problem(with: request, secret: "wrong"))
+
+        var altered = request
+        altered.url = URL(string: "https://examplebucket.s3.amazonaws.com/test.txt?uploadId=1")
+        XCTAssertNotNil(SigV4Checker.problem(with: altered, secret: secret))
+        altered = request
+        altered.setValue("*", forHTTPHeaderField: "If-None-Match")
+        XCTAssertEqual(SigV4Checker.problem(with: altered, secret: secret),
+                       "if-none-match is sent but not signed")
+    }
+
+    func testDemoModeCannotReachStorageOrChangeKeys() async throws {
+        XCTAssertFalse(DemoMode.isActive)
+        XCTAssertTrue(DemoMode.allowsKeychainWrites)
+        XCTAssertTrue(S3Client.defaultSession === URLSession.shared)
+        setenv("SNAPSIPHON_DEMO", "ready", 1)
+        defer { unsetenv("SNAPSIPHON_DEMO") }
+        XCTAssertTrue(DemoMode.isActive)
+        XCTAssertFalse(DemoMode.allowsKeychainWrites)
+
+        XCTAssertThrowsError(try S3CredentialStore.save(
+            S3Credentials(accessKeyID: "id", secretAccessKey: "secret"))) {
+                XCTAssertTrue($0 is DemoMode.Blocked, "\($0)")
+            }
+        // Built the way the Storage screen builds one.
+        var config = S3Config()
+        config.endpoint = "s3.example.com"
+        config.region = "us-east-1"
+        config.bucket = "photos"
+        let client = S3Client(config: config, credentials: S3Credentials(accessKeyID: "id",
+                                                                         secretAccessKey: "secret"))
+        XCTAssertFalse(client.session === URLSession.shared)
+        do {
+            try await client.testConnection()
+            XCTFail("Must not reach the network")
+        } catch let error as URLError {
+            XCTAssertEqual(error.code, .notConnectedToInternet)
+        }
+    }
+
     func testSessionTokenIsSigned() throws {
         let signer = SigV4(accessKeyID: "id", secretAccessKey: "secret",
                            region: "us-east-1", sessionToken: "token")
@@ -62,6 +115,55 @@ final class S3AndRestoreTests: XCTestCase {
         XCTAssertTrue(script.contains("e.tag.rsplit(\"}\", 1)[-1]"))
         XCTAssertTrue(script.contains("x-amz-security-token"))
         XCTAssertTrue(script.contains("ck_db.unlink(missing_ok=True)"))
+    }
+
+    private func restoreScript(includeSecrets: Bool, ageSecret: String? = "AGE-SECRET-KEY-1TEST",
+                               sessionToken: String? = "test-session-token") -> String {
+        var config = S3Config()
+        config.endpoint = "s3.example.com"
+        config.region = "us-east-1"
+        config.bucket = "test-bucket"
+        return RestoreScript.build(
+            config: config,
+            credentials: S3Credentials(accessKeyID: "test-access-id",
+                                       secretAccessKey: "test-storage-secret",
+                                       sessionToken: sessionToken),
+            ageSecret: ageSecret, includeSecrets: includeSecrets)
+    }
+
+    func testFullRestoreScriptSaysWhichSecretsItHolds() {
+        let full = restoreScript(includeSecrets: true)
+        for value in ["test-storage-secret", "test-session-token", "AGE-SECRET-KEY-1TEST"] {
+            XCTAssertTrue(full.contains(value), value)
+        }
+        XCTAssertTrue(full.contains("live storage credentials (including a session token)"))
+        XCTAssertTrue(full.contains("and an age secret key. Store it like a password."))
+        XCTAssertFalse(full.contains("does NOT contain"))
+
+        let noToken = restoreScript(includeSecrets: true, sessionToken: nil)
+        XCTAssertFalse(noToken.contains("including a session token"))
+
+        // A phone with only public keys has no age secret to include.
+        let noAgeSecret = restoreScript(includeSecrets: true, ageSecret: nil)
+        XCTAssertTrue(noAgeSecret.contains("does NOT contain an age secret key"))
+        XCTAssertFalse(noAgeSecret.contains("and an age secret key"))
+        XCTAssertTrue(noAgeSecret.contains("AGE_SECRET = \"\""))
+    }
+
+    func testSecretFreeRestoreScriptHoldsNoneAndSaysSo() {
+        let script = restoreScript(includeSecrets: false)
+        for value in ["test-storage-secret", "test-session-token", "AGE-SECRET-KEY-1TEST"] {
+            XCTAssertFalse(script.contains(value), value)
+        }
+        for name in ["SECRET_KEY", "SESSION_TOKEN", "AGE_SECRET"] {
+            XCTAssertTrue(script.contains("\n\(name) = \"\""), name)
+        }
+        for value in ["s3.example.com", "test-bucket", "test-access-id"] {
+            XCTAssertTrue(script.contains(value), value)
+        }
+        XCTAssertTrue(script.contains("storage address, bucket, folder and access key ID"))
+        XCTAssertTrue(script.contains("It does NOT contain the storage secret key, a session token or the age"))
+        XCTAssertFalse(script.contains("This file contains live"))
     }
 
     func testVersionListingPaginatesAndMalformedXMLFails() async throws {

@@ -1,0 +1,16 @@
+{
+  "appIdentifier": "ca.straybits.snapsiphon",
+  "locale": "en-CA",
+  "localeConfirmed": false,
+  "manualItems": [
+    "App Privacy answers are published as Data Not Collected (docs/app-store/privacy-answers.md)",
+    "The age rating questionnaire and calculated rating have been checked, including \"pew pew mode\"",
+    "The encryption decision is made, and any questions Apple asked were answered accurately (docs/app-store/encryption-decision.md)",
+    "Any agreement Apple is waiting for is accepted (a free app doesn't need Paid Apps, tax or banking)",
+    "EU trader status is complete if Apple asks for it",
+    "The app is free, and its countries are right, including whether new countries are added automatically",
+    "The whole test plan passed on this exact build, including the restore on a clean computer (docs/app-store/test-plan.md)",
+    "The review storage works on mobile data with any VPN off, has space, and starts with an empty folder (docs/app-store/review-bucket.md)",
+    "The review contact and notes in App Store Connect are right, and no placeholders remain"
+  ]
+}

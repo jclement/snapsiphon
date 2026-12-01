@@ -1,0 +1,36 @@
+Your photos. Your keys. Your bucket.
+
+SnapSiphon encrypts your photos and videos on your iPhone, then uploads them straight to S3-compatible storage you control. Your storage provider keeps the files but can't open them. We don't run a server for your backups, and there's no account with us.
+
+BEFORE YOU START
+• You need your own S3-compatible storage that works over HTTPS, such as Backblaze B2, Cloudflare R2, AWS S3 or your own server. Your provider may charge you.
+• You should be comfortable creating a storage bucket and access key.
+• Save your encryption key somewhere other than your phone. If you lose every key that can open your backup, it can't be recovered. We don't have a copy.
+
+ENCRYPTED ON YOUR IPHONE
+• Uses the open age encryption format
+• Use the key created on your phone, your own age keys, or Secure Enclave and YubiKey recipients
+• File names are scrambled and your backup's index is encrypted. Your provider can still see details such as file sizes and upload times
+• Face ID, Touch ID or your passcode protects Settings and exports that contain secrets
+
+RESTORE WITHOUT THE APP
+You restore on a computer, using a Python script you export from SnapSiphon. It downloads and decrypts your files, gives them back their original names and checks them against their recorded SHA-256 hashes. It doesn't need the app, so your backup doesn't depend on us. Export the script and try it before you need it. You'll need Python 3.8 or later, and either the age tool or Python's cryptography package. Secure Enclave and YubiKey keys need the age tool, the matching plugin and the original hardware.
+
+BUILT FOR A LONG-TERM ARCHIVE
+• Works with storage keys that can't delete files, and with Object Lock
+• Deleting a photo from your iPhone doesn't immediately delete its backup. Cleanup is up to you, and has a waiting period
+• Verify checks that every backup is there and the right size, without downloading your photos
+• Identical files are only stored once
+
+YOU'RE IN CONTROL
+• Choose photos, videos, favorites, hidden items and a start date
+• Set parallel uploads, speed limits, Wi-Fi-only uploads and a low-battery pause
+• Follow live progress and get optional reminders
+
+WHAT'S SAVED
+SnapSiphon backs up original photos and videos. Live Photo motion clips are optional and off by default. Edits, albums and the second file in a RAW+JPEG pair aren't included. Use a separate storage folder for each iPhone.
+
+FREE
+SnapSiphon is free. Backups run while the app is open, so keep it open until they finish. You can choose to start one whenever you open the app.
+
+No ads or tracking. The source code is public under the MIT license.

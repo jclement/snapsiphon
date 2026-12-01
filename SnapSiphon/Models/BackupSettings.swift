@@ -43,10 +43,6 @@ struct BackupSettings: Codable, Equatable {
     // Housekeeping
     var autoStartOnLaunch: Bool = false
 
-    /// Opportunistic background backups via BGProcessingTask — iOS grants short
-    /// windows (typically overnight, charging, on Wi-Fi). Best-effort by design.
-    var backgroundBackup: Bool = true
-
     /// Local-notification reminder when no backup has run for N days (0 = off).
     var reminderDays: Int = 0
 

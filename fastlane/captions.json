@@ -1,0 +1,44 @@
+[
+  {
+    "file": "01-backed-up",
+    "style": "blue",
+    "title": ["Your photos.", "Your keys."],
+    "detail": "Encrypted on your iPhone before upload.",
+    "alt": "The SnapSiphon dashboard, with a progress ring at 100% and the message Everything backed up."
+  },
+  {
+    "file": "02-uploading",
+    "style": "violet",
+    "title": ["Straight to", "your storage."],
+    "detail": "Use any S3-compatible bucket over HTTPS.",
+    "alt": "A backup in progress at 76%, with three files being encrypted or uploaded, the speed and the time left."
+  },
+  {
+    "file": "03-restore-script",
+    "style": "blue",
+    "title": ["Restore without", "the app."],
+    "detail": "Run one Python script on a computer.",
+    "alt": "The Python restore script in SnapSiphon, with buttons to share or copy it. It will ask for the secret keys when it runs."
+  },
+  {
+    "file": "04-keys",
+    "style": "violet",
+    "title": ["Use the keys", "you trust."],
+    "detail": "age, Secure Enclave or YubiKey.",
+    "alt": "The Encryption screen, showing this phone's key, another public key and a YubiKey."
+  },
+  {
+    "file": "05-storage",
+    "style": "blue",
+    "title": ["Bring your", "own bucket."],
+    "detail": "No account with us. No backup server.",
+    "alt": "The Storage screen, with fields for an S3-compatible server, region, bucket, folder and access key."
+  },
+  {
+    "file": "06-settings",
+    "style": "violet",
+    "title": ["Choose what", "to back up."],
+    "detail": "Photos, videos, Live Photo clips and more.",
+    "alt": "The Settings screen, with switches for photos, videos, favourites, Live Photo motion clips and the Hidden album."
+  }
+]

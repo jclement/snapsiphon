@@ -296,8 +296,9 @@ enum Age {
 
     /// Stream-decrypt an age file with an X25519 identity, verifying the header
     /// MAC and every chunk's Poly1305 tag — a successful decrypt is
-    /// cryptographic proof the stored object is intact and restorable. Used by
-    /// the verify feature's spot check (and any future in-app restore).
+    /// cryptographic proof the stored object is intact and restorable. Used to
+    /// check stored files before trusting them, and to read the repository's
+    /// own checkpoints and journals.
     static func decryptFile(at source: URL, to destination: URL, identity: Identity) throws {
         let input = try FileHandle(forReadingFrom: source)
         defer { try? input.close() }
@@ -346,7 +347,7 @@ enum Age {
         guard FileManager.default.createFile(
             atPath: destination.path,
             contents: nil,
-            attributes: [.protectionKey: FileProtectionType.complete]
+            attributes: [.protectionKey: WorkFolders.plaintextProtection]
         ) else {
             throw CocoaError(.fileWriteUnknown)
         }

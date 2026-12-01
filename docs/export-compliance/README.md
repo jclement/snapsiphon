@@ -1,5 +1,11 @@
 # U.S. Export Compliance (App Store)
 
+> **Check before using these notes (2026-11-30).** Parts of them don't match
+> the current `Info.plist` or sources. This includes the flag, whether an annual
+> report is needed, the filing email and the CSV format. **Don't send the email
+> or CSV below yet.** Jeff's original decision hasn't been changed. See
+> [the encryption decision](../app-store/encryption-decision.md).
+
 SnapSiphon encrypts user photo backups client-side using its own implementation
 of the age format (X25519, ChaCha20-Poly1305, HKDF-SHA256 — all standard IETF
 algorithms, built on Apple CryptoKit). Under the U.S. Export Administration

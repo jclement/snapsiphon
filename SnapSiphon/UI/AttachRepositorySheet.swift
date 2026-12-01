@@ -18,23 +18,27 @@ struct AttachRepositorySheet: View {
                 VStack(alignment: .leading, spacing: 16) {
                     HStack(spacing: 10) {
                         Image(systemName: "externaldrive.badge.questionmark")
-                            .font(.system(size: 34)).foregroundStyle(Theme.teal)
+                            .font(Theme.text(34)).foregroundStyle(Theme.teal)
+                            .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Existing backup found")
                                 .font(Theme.rounded(20, weight: .bold)).foregroundStyle(Theme.textPrimary)
                             Text("\(info.generations) generation\(info.generations == 1 ? "" : "s") · \(info.journalFiles) journal\(info.journalFiles == 1 ? "" : "s") in this folder")
                                 .font(Theme.mono(11)).foregroundStyle(Theme.textSecondary)
                         }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isHeader)
                     }
 
                     Text("This folder already contains a SnapSiphon repository — probably from another phone, or from this one before a reinstall. Nothing has been uploaded.")
-                        .font(.system(size: 14)).foregroundStyle(Theme.textSecondary)
+                        .font(Theme.text(14)).foregroundStyle(Theme.textSecondary)
 
                     HStack(alignment: .top, spacing: 8) {
                         Image(systemName: "exclamationmark.octagon.fill")
-                            .foregroundStyle(.red).font(.system(size: 14))
+                            .foregroundStyle(.red).font(Theme.text(14))
+                            .accessibilityHidden(true)
                         Text("Two devices must NEVER back up into the same folder. Each writes its own journal chain; interleaving them corrupts both backups. If another phone is still using this folder, give this one a different folder.")
-                            .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                            .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                     }
                     .padding(10)
                     .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.12)))
@@ -42,9 +46,10 @@ struct AttachRepositorySheet: View {
                     if !engine.keyManager.hasIdentity {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "key.slash")
-                                .foregroundStyle(.orange).font(.system(size: 14))
+                                .foregroundStyle(.orange).font(Theme.text(14))
+                                .accessibilityHidden(true)
                             Text("This phone holds no secret key, so it cannot read this repository. To take over or verify, first import your saved AGE-SECRET-KEY in Settings → Encryption key. With a public key only, your option here is a different folder.")
-                                .font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                                .font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         }
                         .padding(10)
                         .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.12)))
@@ -100,6 +105,7 @@ struct AttachRepositorySheet: View {
             .containerRelativeFrame(.horizontal)
             .background(Theme.canvas.ignoresSafeArea())
             .interactiveDismissDisabled(working)
+            .announcesOutcome(report)
         }
     }
 
@@ -124,13 +130,15 @@ struct AttachRepositorySheet: View {
                 }
             }
             Text(progress?.detail ?? engine.attachStatus ?? "Starting…")
-                .font(.system(size: 12))
+                .font(Theme.text(12))
                 .foregroundStyle(Theme.textSecondary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(12)
         .background(RoundedRectangle(cornerRadius: 12).fill(Theme.surface))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Theme.teal.opacity(0.35), lineWidth: 1))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.updatesFrequently)
     }
 
     /// The verify/take-over outcome, styled so success is unmissable: a green
@@ -146,7 +154,7 @@ struct AttachRepositorySheet: View {
         let detail = lines.count > 1 ? String(lines[1]) : nil
         return HStack(alignment: .top, spacing: 12) {
             Image(systemName: icon)
-                .font(.system(size: 26))
+                .font(Theme.text(26))
                 .foregroundStyle(color)
             VStack(alignment: .leading, spacing: 4) {
                 Text(headline)
@@ -154,7 +162,7 @@ struct AttachRepositorySheet: View {
                     .foregroundStyle(color)
                 if let detail {
                     Text(detail)
-                        .font(.system(size: 13))
+                        .font(Theme.text(13))
                         .foregroundStyle(Theme.textPrimary.opacity(0.85))
                 }
             }
@@ -165,6 +173,8 @@ struct AttachRepositorySheet: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 12).fill(color.opacity(0.14)))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(color.opacity(0.5), lineWidth: 1))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Format.spokenStatus(report))
     }
 
     private func optionButton(icon: String, title: String, detail: String,
@@ -172,12 +182,13 @@ struct AttachRepositorySheet: View {
         Button(action: action) {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: icon)
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(Theme.text(20, weight: .semibold))
                     .foregroundStyle(color)
-                    .frame(width: 28)
+                    .frame(minWidth: 28)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 3) {
                     Text(title).font(Theme.rounded(16, weight: .semibold)).foregroundStyle(Theme.textPrimary)
-                    Text(detail).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
+                    Text(detail).font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
                         .multilineTextAlignment(.leading)
                 }
                 Spacer(minLength: 0)

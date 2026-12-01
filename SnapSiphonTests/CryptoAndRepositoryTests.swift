@@ -101,6 +101,82 @@ final class CryptoAndRepositoryTests: XCTestCase {
         XCTAssertEqual(loaded.parallelUploads, BackupSettings.parallelRange.upperBound)
     }
 
+    func testSettingsFromVersionsWithBackgroundBackupKeepEverythingElse() throws {
+        // What 0.2.6 saved, with every setting changed from its default.
+        let saved = """
+        {"includePhotos":false,"includeVideos":false,"favoritesOnly":true,"backupLivePhotoMovies":true,
+         "backupHiddenPhotos":true,"backupCutoff":700000000,"parallelUploads":5,"speedLimitMBps":12.5,
+         "chunkRetryLimit":7,"wifiOnly":false,"pauseOnLowBattery":false,"lowBatteryThreshold":0.4,
+         "keepScreenOnWhileUploading":false,"runInLowPowerMode":true,"pewPewMode":true,
+         "autoStartOnLaunch":true,"backgroundBackup":BACKGROUND,"reminderDays":4,"journalEvery":50,
+         "checkpointEvery":30,"propagateDeletes":true,"deleteGraceDays":90}
+        """
+        var expected = BackupSettings()
+        expected.includePhotos = false
+        expected.includeVideos = false
+        expected.favoritesOnly = true
+        expected.backupLivePhotoMovies = true
+        expected.backupHiddenPhotos = true
+        expected.backupCutoff = Date(timeIntervalSinceReferenceDate: 700_000_000)
+        expected.parallelUploads = 5
+        expected.speedLimitMBps = 12.5
+        expected.chunkRetryLimit = 7
+        expected.wifiOnly = false
+        expected.pauseOnLowBattery = false
+        expected.lowBatteryThreshold = 0.4
+        expected.keepScreenOnWhileUploading = false
+        expected.runInLowPowerMode = true
+        expected.pewPewMode = true
+        expected.autoStartOnLaunch = true
+        expected.reminderDays = 4
+        expected.journalEvery = 50
+        expected.checkpointEvery = 30
+        expected.propagateDeletes = true
+        expected.deleteGraceDays = 90
+
+        let key = "SnapSiphon.settings.v1"
+        let previous = UserDefaults.standard.data(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        for background in ["true", "false"] {
+            let json = saved.replacingOccurrences(of: "BACKGROUND", with: background)
+            UserDefaults.standard.set(Data(json.utf8), forKey: key)
+            XCTAssertEqual(BackupSettings.load(), expected)
+            BackupSettings.load().save()
+            XCTAssertEqual(BackupSettings.load(), expected, "after saving again")
+            let resaved = try XCTUnwrap(UserDefaults.standard.data(forKey: key))
+            XCTAssertFalse(String(decoding: resaved, as: UTF8.self).contains("backgroundBackup"))
+        }
+    }
+
+    @MainActor
+    func testOldBackgroundTasksAreCancelledOnlyOnce() throws {
+        let suite = "background-tasks-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var calls = 0
+        for _ in 1...2 {
+            BackupEngine.cancelOldBackgroundTasks(defaults: defaults) {
+                calls += 1
+                XCTAssertTrue(defaults.bool(forKey: BackupEngine.cancelledBackgroundTasksKey),
+                              "The flag must be saved before cancelling")
+            }
+        }
+        XCTAssertEqual(calls, 1)
+    }
+
+    /// The real call, as on the first launch after an update: nothing is
+    /// registered, and Info.plist no longer permits any task.
+    @MainActor
+    func testCancellingBackgroundTasksWithNoHandlerDoesNotCrash() throws {
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "BGTaskSchedulerPermittedIdentifiers"))
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "UIBackgroundModes"))
+        let suite = "background-tasks-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        BackupEngine.cancelOldBackgroundTasks(defaults: defaults)
+        XCTAssertTrue(defaults.bool(forKey: BackupEngine.cancelledBackgroundTasksKey))
+    }
+
     func testRepositoryLibraryMatcherUsesPhotosNotTheClearedCache() {
         let captured = Date(timeIntervalSince1970: 1_700_000_000)
         let repository = [

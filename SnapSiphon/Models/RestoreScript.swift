@@ -13,10 +13,6 @@ import Foundation
 /// backend: the `age` CLI (preferred) or `pip3 install cryptography` (a
 /// pure-Python age-v1 decryptor is embedded).
 enum RestoreScript {
-    /// `includeSecrets: false` leaves SECRET_KEY and AGE_SECRET empty — the
-    /// script's startup config review highlights them as missing and prompts
-    /// (hidden input) at run time, so the exported file is safe-ish to store
-    /// anywhere the bucket name is acceptable.
     /// Escape a value for embedding inside a double-quoted Python string
     /// literal — config values are user-controlled text and must never be able
     /// to break out of the assignment.
@@ -37,6 +33,42 @@ enum RestoreScript {
         return out
     }
 
+    /// What the file holds and how carefully to store it. Built from the values
+    /// actually included: a full export has no age secret when the phone only
+    /// has public keys, and a session token only if one is configured. Goes in
+    /// the script's docstring, so it must not contain quotes or backslashes.
+    private static func contentsNotice(includeSecrets: Bool, hasAgeSecret: Bool,
+                                       hasSessionToken: Bool) -> String {
+        guard includeSecrets else {
+            return """
+            This file contains your storage address, bucket, folder and access key ID.
+            It does NOT contain the storage secret key, a session token or the age
+            secret key, so it cannot open your archive on its own. Run it in a
+            terminal to enter the secret key and age secret key. If your storage
+            uses a session token, choose Session token from the list to enter it.
+            """
+        }
+        let storage = hasSessionToken
+            ? "storage credentials (including a session token)" : "storage credentials"
+        guard hasAgeSecret else {
+            return """
+            ⚠️  This file contains live \(storage).
+                It does NOT contain an age secret key, because the phone had none.
+                Run it in a terminal to enter yours. Store this file like a password:
+                anyone holding it can use those credentials.
+            """
+        }
+        return """
+        ⚠️  This file contains live \(storage)
+            and an age secret key. Store it like a password. Anyone holding it can
+            read your entire archive.
+        """
+    }
+
+    /// `includeSecrets: false` leaves SECRET_KEY, SESSION_TOKEN and AGE_SECRET
+    /// empty. When run in a terminal, the script marks the secret key and age
+    /// secret as missing and won't continue without them. The session token is
+    /// optional, so it must be picked from the list. All three are typed hidden.
     static func build(config: S3Config, credentials: S3Credentials, ageSecret: String?,
                       includeSecrets: Bool = true) -> String {
         let secret = pyString(includeSecrets ? (ageSecret ?? "") : "")
@@ -48,6 +80,9 @@ enum RestoreScript {
         let accessKey = pyString(credentials.accessKeyID)
         let prefix = pyString(config.prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")))
         let pathStyle = config.usesPathStyle ? "True" : "False"
+        let notice = contentsNotice(includeSecrets: includeSecrets,
+                                    hasAgeSecret: !secret.isEmpty,
+                                    hasSessionToken: !sessionToken.isEmpty)
         return #"""
 #!/usr/bin/env python3
 """SnapSiphon disaster-recovery restore.
@@ -66,8 +101,8 @@ Python `cryptography` package (pip3 install cryptography) as a fallback.
 macOS: a python.org install ships without root certificates — run its
 "Install Certificates.command" once or every download fails with
 CERTIFICATE_VERIFY_FAILED. The system python3 or Homebrew's python just work.
-⚠️  This file contains live bucket credentials and an age secret key.
-    Store it like a password. Anyone holding it can read your entire archive.
+
+\#(notice)
 """
 import sys
 if sys.version_info < (3, 8):

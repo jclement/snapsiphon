@@ -35,6 +35,13 @@ struct S3Config: Codable, Equatable {
         !endpoint.isEmpty && !bucket.isEmpty && !region.isEmpty
     }
 
+    /// Identifies this bucket and folder in local records, without storing
+    /// the address itself.
+    var destinationID: String {
+        let folder = prefix.trimmingCharacters(in: CharacterSet(charactersIn: "/ "))
+        return SigV4.hexSHA256(Data([endpoint.lowercased(), bucket, folder].joined(separator: "\n").utf8))
+    }
+
     /// Reduce a pasted endpoint to the bare host `endpoint` expects. Dashboards
     /// hand out `https://<id>.r2.cloudflarestorage.com/` and users paste it
     /// verbatim; left as-is it produces `https://https://…//bucket/key` and a
@@ -63,9 +70,11 @@ enum S3Error: Error, LocalizedError {
     case http(Int, String)
     case network(String)
     case malformedResponse(String)
-    case objectTooLarge(Int64)
-    /// A create-once key already holds different content.
-    case occupied(String)
+    case objectTooLarge(Int64, limit: Int64)
+    /// Too big for one PUT, and the provider has no multipart uploads.
+    case multipartUnsupported(Int64, limit: Int64)
+    /// A create-once key already holds different content, with this sha256.
+    case occupied(String, contentHash: String)
 
     var errorDescription: String? {
         switch self {
@@ -74,24 +83,43 @@ enum S3Error: Error, LocalizedError {
             return "Storage returned HTTP \(code).\(body.isEmpty ? "" : " \(body.prefix(300))")"
         case .network(let m): return "Network error: \(m)"
         case .malformedResponse(let m): return "Storage returned an invalid S3 response: \(m)"
-        case .objectTooLarge(let bytes):
-            return "This file would require a \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)) single upload, above SnapSiphon's 5 GB limit. Multipart upload is not implemented yet."
-        case .occupied(let key): return "Storage already holds different content at \(key)."
+        case .objectTooLarge(let bytes, let limit):
+            return "This file needs a \(Self.size(bytes)) upload, above the \(Self.size(limit)) limit for S3 storage."
+        case .multipartUnsupported(let bytes, let limit):
+            return "This file needs a \(Self.size(bytes)) upload. This storage provider doesn't support multipart uploads, so it can't accept files over \(Self.size(limit)). Use a provider that supports multipart uploads."
+        case .occupied(let key, _): return "Storage already holds different content at \(key)."
         }
+    }
+
+    private static func size(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
 
 /// A thin async S3 client: signs with SigV4 and uploads via `URLSession`.
-/// Kept deliberately small — just the verbs SnapSiphon needs (PUT, HEAD, GET
-/// list) so there is no opaque SDK between the user's photos and their bucket.
+/// Kept deliberately small — just the verbs SnapSiphon needs (PUT, HEAD, GET,
+/// list, and multipart in MultipartUpload.swift) so there is no opaque SDK between the user's photos and their bucket.
 final class S3Client {
-    static let maximumSinglePutBytes: Int64 = 5_000_000_000
     let config: S3Config
-    private let signer: SigV4
-    private let session: URLSession
+    let limits: UploadLimits
+    /// Where multipart uploads are recorded until they're settled.
+    let ledger: MultipartLedger?
+    let signer: SigV4
+    let session: URLSession
 
-    init(config: S3Config, credentials: S3Credentials, session: URLSession = .shared) {
+    /// Can't reach the network in demo mode, whichever screen asks.
+    static var defaultSession: URLSession {
+        guard DemoMode.isActive else { return .shared }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [DemoMode.OfflineProtocol.self]
+        return URLSession(configuration: configuration)
+    }
+
+    init(config: S3Config, credentials: S3Credentials, session: URLSession = S3Client.defaultSession,
+         limits: UploadLimits = UploadLimits(), ledger: MultipartLedger? = nil) {
         self.config = config
+        self.ledger = ledger
+        self.limits = limits
         self.signer = SigV4(accessKeyID: credentials.accessKeyID,
                             secretAccessKey: credentials.secretAccessKey,
                             region: config.region,
@@ -105,7 +133,7 @@ final class S3Client {
         return p.isEmpty ? name : "\(p)/\(name)"
     }
 
-    private func objectURL(key: String) throws -> URL {
+    func objectURL(key: String) throws -> URL {
         let encodedKey = key.split(separator: "/", omittingEmptySubsequences: false)
             .map { SigV4.uriEncode(String($0), encodeSlash: true) }
             .joined(separator: "/")
@@ -140,13 +168,12 @@ final class S3Client {
                    now: Date = Date(),
                    progress: ((Double) -> Void)? = nil) async throws {
         let url = try objectURL(key: key)
-        let size = (try? FileManager.default.attributesOfItem(atPath: fileURL.path)[.size] as? NSNumber)?.int64Value
-        if let size, size > Self.maximumSinglePutBytes {
-            throw S3Error.objectTooLarge(size)
+        let size = try Self.fileSize(of: fileURL)
+        guard size <= limits.maximumSinglePut else {
+            throw S3Error.objectTooLarge(size, limit: limits.maximumSinglePut)
         }
 
-        var headers: [String: String] = ["content-type": contentType]
-        if let size { headers["content-length"] = String(size) }
+        var headers = ["content-type": contentType, "content-length": String(size)]
         // Object-Lock buckets (and integrity-checking in general) require Content-MD5.
         if let contentMD5 { headers["content-md5"] = contentMD5 }
         // Conditional create (AWS/R2 honor it; others ignore it harmlessly):
@@ -157,8 +184,10 @@ final class S3Client {
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         for (k, v) in signed.headers { request.setValue(v, forHTTPHeaderField: k) }
-        let delegate = UploadProgressDelegate(progress: progress) {
-            try ThrottledBodyStream(fileURL: fileURL, bytesPerSecond: bytesPerSecond)
+        let limiter = SyncTokenBucket(bytesPerSecond: bytesPerSecond)
+        let delegate = UploadProgressDelegate(expectedBytes: size, progress: progress) {
+            try ThrottledBodyStream(slice: FileSlice(url: fileURL, offset: 0, length: size),
+                                    limiter: limiter)
         }
 
         if bytesPerSecond > 0 {
@@ -193,8 +222,9 @@ final class S3Client {
             defer { try? FileManager.default.removeItem(at: existingURL) }
             // Absent or unreadable: the original failure is the real one.
             guard (try? await getObject(key: key, to: existingURL)) != nil else { throw error }
-            if try Repo.sha256Hex(fileAt: existingURL) == Repo.sha256Hex(fileAt: fileURL) { return }
-            throw refused ? S3Error.occupied(key) : error
+            let existingHash = try Repo.sha256Hex(fileAt: existingURL)
+            if try existingHash == Repo.sha256Hex(fileAt: fileURL) { return }
+            throw refused ? S3Error.occupied(key, contentHash: existingHash) : error
         }
     }
 
@@ -305,23 +335,22 @@ final class S3Client {
 
     // MARK: GET (verification downloads)
 
-    /// Download an object to a local file (streamed by URLSession).
+    /// Download an object to a local file (streamed by URLSession). Everything
+    /// the app stores is encrypted, so the file can be used while locked.
     func getObject(key: String, to destination: URL, now: Date = Date()) async throws {
         let url = try objectURL(key: key)
         let signed = signer.sign(method: "GET", url: url, now: now)
         var request = URLRequest(url: url)
         for (k, v) in signed.headers { request.setValue(v, forHTTPHeaderField: k) }
         let (tmp, response) = try await session.download(for: request)
+        defer { try? FileManager.default.removeItem(at: tmp) }   // gone already once moved
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let body = (try? String(contentsOf: tmp, encoding: .utf8)) ?? ""
-            try? FileManager.default.removeItem(at: tmp)
             throw S3Error.http((response as? HTTPURLResponse)?.statusCode ?? -1, body)
         }
         try? FileManager.default.removeItem(at: destination)
         try FileManager.default.moveItem(at: tmp, to: destination)
-        try FileManager.default.setAttributes(
-            [.protectionKey: FileProtectionType.complete],
-            ofItemAtPath: destination.path)
+        try WorkFolders.protect(destination, WorkFolders.encryptedProtection)
     }
 
     // MARK: List (verify / reconcile remote → local index)
@@ -332,10 +361,116 @@ final class S3Client {
         let etag: String   // MD5 hex for single-part uploads (quotes stripped)
     }
 
-    /// List objects under the configured prefix with size + ETag (one page,
-    /// up to 1000). This is verification's workhorse: ~10 requests cover a
-    /// 10k-object archive, no per-object HEADs needed.
-    func listObjects(subPrefix: String? = nil, continuationToken: String? = nil, now: Date = Date()) async throws -> (objects: [RemoteObject], next: String?) {
+    /// One page of a listing, up to 1000 objects.
+    struct ListingPage {
+        /// With their keys exactly as sent, as restore scripts use them.
+        var objects: [RemoteObject] = []
+        /// nil on the last page.
+        var next: String?
+        /// The prefix the server says it listed, if it says.
+        var prefix: String?
+    }
+
+    /// Reads a listing page by page. Every loop over pages must use this: it
+    /// stops one that would never end, so it can't hang.
+    struct Listing {
+        fileprivate let client: S3Client
+        fileprivate let prefix: String
+        private var token: String?
+        private var usedTokens = Set<String>()
+        private var isFinished = false
+
+        fileprivate init(client: S3Client, prefix: String) {
+            self.client = client
+            self.prefix = prefix
+        }
+
+        /// The next page, or nil after the last one.
+        mutating func next() async throws -> ListingPage? {
+            if isFinished { return nil }
+            let page = try await client.listPage(prefix: prefix, continuationToken: token)
+            if let next = page.next, !usedTokens.insert(next).inserted {
+                throw S3Error.malformedResponse("the bucket listing repeated a page token, so it can't be read to the end")
+            }
+            token = page.next
+            isFinished = page.next == nil
+            return page
+        }
+    }
+
+    /// Every object under the configured prefix, or part of it. This is
+    /// verification's workhorse: ~10 requests cover a 10k-object archive, no
+    /// per-object HEADs needed.
+    func listing(subPrefix: String) -> Listing {
+        Listing(client: self, prefix: fullKey(for: subPrefix))
+    }
+
+    /// Whether a listing includes exactly this key. This is a second opinion
+    /// on a HEAD's 404, which some proxies and servers return by mistake. Only
+    /// a complete listing without the key means it's missing. Anything unclear
+    /// throws.
+    ///
+    /// Longer keys can share the prefix, and not every server sorts them, so
+    /// the key could be on any page.
+    func isListed(key: String) async throws -> Bool {
+        var pages = Listing(client: self, prefix: key)
+        while let page = try await pages.next() {
+            // The whole key is the prefix, so an encoded form of it has already
+            // been refused, as its bytes differ. It can't count as missing.
+            if page.objects.contains(where: { $0.key.utf8.elementsEqual(key.utf8) }) { return true }
+        }
+        return false
+    }
+
+    /// A listing of another folder could make this one look empty. Servers can
+    /// leave the prefix out, encode it, or change the slashes at either end,
+    /// so only a clear mismatch counts. `requireKeys` is stricter. Their bucket
+    /// name isn't checked, as aliases and access points can have a different
+    /// one.
+    private static func requireListing(_ page: ListingPage, of prefix: String) throws {
+        func trimmed(_ text: String) -> String {
+            text.trimmingCharacters(in: CharacterSet(charactersIn: "/").union(.whitespacesAndNewlines))
+        }
+        guard let echoed = page.prefix, !echoed.isEmpty else { return }
+        guard spellings(of: echoed).contains(where: { trimmed($0) == trimmed(prefix) }) else {
+            throw S3Error.malformedResponse("the bucket listing was for a different prefix")
+        }
+    }
+
+    /// Every key must start with the exact prefix we asked for. Callers look
+    /// for names they know, so any other key would be skipped, and the listing
+    /// could look empty.
+    ///
+    /// Encoded keys aren't decoded, because restore scripts don't decode them
+    /// either. The app must never back up where its script can't find the
+    /// backup. If encoding changes the prefix, this refuses the listing.
+    ///
+    /// Compares bytes, as S3 does. Swift strings treat different Unicode forms
+    /// of a name as equal, but they're different keys. They also treat a "/"
+    /// followed by a combining mark as a different character.
+    private static func requireKeys(_ page: ListingPage, under prefix: String) throws {
+        guard page.objects.allSatisfy({ $0.key.utf8.starts(with: prefix.utf8) }) else {
+            throw S3Error.malformedResponse("its listing has file names SnapSiphon can't safely use, so it stopped. If there's no backup in this folder yet, a simpler folder name may help: only letters, numbers and hyphens, with no spaces or accents. If there's already a backup here, don't change the folder.")
+        }
+    }
+
+    /// Some servers encode a space as "+".
+    private static func urlDecoded(_ text: String) -> String? {
+        text.replacingOccurrences(of: "+", with: " ").removingPercentEncoding
+    }
+
+    /// `text` as it is, and each way it could have been encoded.
+    private static func spellings(of text: String) -> [String] {
+        [text, text.removingPercentEncoding, urlDecoded(text)].compactMap { $0 }
+    }
+
+    /// One page under the configured prefix. To read them all, use `listing`.
+    func listObjects(subPrefix: String? = nil, continuationToken: String? = nil) async throws -> ListingPage {
+        try await listPage(prefix: fullKey(for: subPrefix ?? ""), continuationToken: continuationToken)
+    }
+
+    private func listPage(prefix: String, continuationToken: String?,
+                          now: Date = Date()) async throws -> ListingPage {
         var components = try bucketURLComponents()
         // Match the slash-terminated prefix used for uploads (fullKey) — a B2
         // key restricted to "SnapSiphon/" answers a bare "SnapSiphon" with
@@ -348,7 +483,6 @@ final class S3Client {
         // prefix, whole bucket) omits the parameter rather than sending
         // "prefix=".
         var items = [("list-type", "2")]
-        let prefix = fullKey(for: subPrefix ?? "")
         if !prefix.isEmpty {
             items.append(("prefix", prefix))
         }
@@ -366,8 +500,10 @@ final class S3Client {
         let (data, response) = try await session.data(for: request)
         try Self.validate(response: response, data: data)
 
-        let parser = ListBucketParser()
-        return try parser.parse(data)
+        let page = try ListBucketParser().parse(data)
+        try Self.requireListing(page, of: prefix)
+        try Self.requireKeys(page, under: prefix)
+        return page
     }
 
     /// Best-effort connectivity check: list a single page.
@@ -375,7 +511,12 @@ final class S3Client {
         _ = try await listObjects()
     }
 
-    private static func validate(response: URLResponse, data: Data) throws {
+    static func fileSize(of url: URL) throws -> Int64 {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return (attributes[.size] as? NSNumber)?.int64Value ?? 0
+    }
+
+    static func validate(response: URLResponse, data: Data) throws {
         guard let http = response as? HTTPURLResponse else { throw S3Error.network("No HTTP response") }
         guard (200..<300).contains(http.statusCode) else {
             throw S3Error.http(http.statusCode, String(data: data, encoding: .utf8) ?? "")
@@ -449,8 +590,10 @@ final class S3Client {
 /// body (server dropped a keep-alive connection, a 307, an auth challenge) it
 /// asks for a fresh one via `needNewBodyStream`; without that the task fails
 /// with `requestBodyStreamExhausted` instead of quietly retrying.
-private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate {
-    let progress: ((Double) -> Void)?
+final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate {
+    /// A streamed body doesn't reliably report its own length.
+    private let expectedBytes: Int64
+    private let progress: ((Double) -> Void)?
     private let makeBodyStream: () throws -> ThrottledBodyStream
     /// Every producer minted for this upload — cancelled together, since a
     /// superseded one still holds a thread and a file handle. Guarded by
@@ -460,12 +603,14 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate {
     private let lock = NSLock()
     private var lastReported: Double = -1
 
-    init(progress: ((Double) -> Void)?, makeBodyStream: @escaping () throws -> ThrottledBodyStream) {
+    init(expectedBytes: Int64, progress: ((Double) -> Void)?,
+         makeBodyStream: @escaping () throws -> ThrottledBodyStream) {
+        self.expectedBytes = expectedBytes
         self.progress = progress
         self.makeBodyStream = makeBodyStream
     }
 
-    /// Build and start a producer for the whole file from byte 0 — a re-send
+    /// Build and start a producer for the whole body from its first byte — a re-send
     /// always restarts the body — and hand back its readable half.
     func mintBodyStream() throws -> InputStream {
         let producer = try makeBodyStream()
@@ -489,8 +634,8 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate {
                     didSendBodyData bytesSent: Int64,
                     totalBytesSent: Int64,
                     totalBytesExpectedToSend: Int64) {
-        guard totalBytesExpectedToSend > 0 else { return }
-        let p = Double(totalBytesSent) / Double(totalBytesExpectedToSend)
+        guard expectedBytes > 0 else { return }
+        let p = min(1, Double(totalBytesSent) / Double(expectedBytes))
         if p - lastReported >= 0.01 || p >= 1 {
             lastReported = p
             progress?(p)
@@ -499,28 +644,57 @@ private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate {
 }
 
 /// Streaming XML parser for the subset of ListBucketResult we care about.
+/// Strict about what would make a listing look empty or complete when it isn't:
+/// the app could then start a repository over an existing one, reload an old
+/// generation, or treat every photo as missing. Optional fields may be left out.
 private final class ListBucketParser: NSObject, XMLParserDelegate {
-    private var objects: [S3Client.RemoteObject] = []
-    private var next: String?
+    private static let root = "ListBucketResult"
+
+    private var page = S3Client.ListingPage()
+    private var truncation = ""
+    private var path: [String] = []
+    private var rootName: String?
+    private var isMissingKey = false
     private var current = ""
     private var currentKey = ""
     private var currentSize: Int64 = 0
     private var currentETag = ""
-    private var inContents = false
 
-    func parse(_ data: Data) throws -> (objects: [S3Client.RemoteObject], next: String?) {
+    func parse(_ data: Data) throws -> S3Client.ListingPage {
         let parser = XMLParser(data: data)
+        // So names are the same with or without a namespace prefix. Otherwise
+        // <s3:Contents> would be skipped, and the listing would look empty.
+        parser.shouldProcessNamespaces = true
         parser.delegate = self
         guard parser.parse() else {
-            throw S3Error.malformedResponse(parser.parserError?.localizedDescription ?? "malformed ListObjects XML")
+            throw Self.notAListing("couldn't be read as XML")
         }
-        return (objects, next)
+        guard rootName == Self.root else {
+            throw Self.notAListing("was <\(rootName ?? "")>")
+        }
+        guard !isMissingKey else {
+            throw S3Error.malformedResponse("the bucket listing has an object with no key")
+        }
+        guard ["", "true", "false", "1", "0"].contains(truncation) else {
+            throw S3Error.malformedResponse("the bucket listing doesn't say clearly whether there's more")
+        }
+        if page.next?.isEmpty == true { page.next = nil }
+        if truncation == "true" || truncation == "1", page.next == nil {
+            throw S3Error.malformedResponse("the bucket listing was cut short, with no way to get the rest")
+        }
+        return page
+    }
+
+    private static func notAListing(_ detail: String) -> S3Error {
+        .malformedResponse("expected a bucket listing, but the reply \(detail). A login page or proxy may have answered instead of storage. Check the endpoint, bucket and network.")
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?, attributes: [String: String] = [:]) {
         current = ""
-        if elementName == "Contents" { inContents = true; currentKey = ""; currentSize = 0; currentETag = "" }
+        if path.isEmpty { rootName = elementName }
+        path.append(elementName)
+        if path == [Self.root, "Contents"] { currentKey = ""; currentSize = 0; currentETag = "" }
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) { current += string }
@@ -528,21 +702,22 @@ private final class ListBucketParser: NSObject, XMLParserDelegate {
     func parser(_ parser: XMLParser, didEndElement elementName: String,
                 namespaceURI: String?, qualifiedName qName: String?) {
         let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
-        switch elementName {
-        case "Key" where inContents: currentKey = trimmed
-        case "Size" where inContents: currentSize = Int64(trimmed) ?? 0
-        case "ETag" where inContents:
+        // The full path, because Prefix and others also appear further down.
+        switch path {
+        // Not trimmed, as restore scripts don't trim keys either.
+        case [Self.root, "Contents", "Key"]: currentKey = current
+        case [Self.root, "Contents", "Size"]: currentSize = Int64(trimmed) ?? 0
+        case [Self.root, "Contents", "ETag"]:
             currentETag = trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "\"")).lowercased()
-        case "Contents":
-            if !currentKey.isEmpty {
-                objects.append(.init(key: currentKey, size: currentSize, etag: currentETag))
-            }
-            inContents = false
-        case "NextContinuationToken":
-            next = trimmed
-        default:
-            break
+        case [Self.root, "Contents"]:
+            if currentKey.isEmpty { isMissingKey = true }
+            page.objects.append(.init(key: currentKey, size: currentSize, etag: currentETag))
+        case [Self.root, "NextContinuationToken"]: page.next = trimmed
+        case [Self.root, "IsTruncated"]: truncation = trimmed.lowercased()
+        case [Self.root, "Prefix"]: page.prefix = trimmed
+        default: break
         }
+        path.removeLast()
     }
 }
 

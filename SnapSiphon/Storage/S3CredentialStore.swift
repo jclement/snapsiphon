@@ -51,6 +51,7 @@ enum S3CredentialStore {
     // MARK: Keychain
 
     private static func write(_ data: Data, account: String) throws {
+        guard DemoMode.allowsKeychainWrites else { throw DemoMode.Blocked() }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -86,6 +87,7 @@ enum S3CredentialStore {
     }
 
     private static func delete(account: String) {
+        guard DemoMode.allowsKeychainWrites else { return }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

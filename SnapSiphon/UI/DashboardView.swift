@@ -2,6 +2,10 @@ import SwiftUI
 
 struct DashboardView: View {
     @EnvironmentObject var engine: BackupEngine
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    /// Keeps the ring readable once large text makes the dashboard scroll.
+    private static let minimumRingHeight: CGFloat = 170
 
     /// Overall file-count progress: uploaded files ÷ library files. Prefers the
     /// live library totals; falls back to the index if they're not loaded yet.
@@ -25,10 +29,14 @@ struct DashboardView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                header
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-                    .padding(.bottom, 10)
+                // Fixed at normal sizes. Large text would fill a small screen
+                // with it, so there it scrolls with the content instead.
+                if !typeSize.isAccessibilitySize {
+                    header
+                        .padding(.horizontal, 16)
+                        .padding(.top, 6)
+                        .padding(.bottom, 10)
+                }
 
                 if engine.isConfigured {
                     configuredBody
@@ -67,21 +75,29 @@ struct DashboardView: View {
     // MARK: Fixed header
 
     private var header: some View {
-        HStack(alignment: .center) {
+        AdaptiveStack(spacing: 8) {
             HStack(spacing: 9) {
-                Image(systemName: "camera.aperture")
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(Theme.teal)
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName: "camera.aperture")
+                        .font(Theme.text(22, weight: .bold))
+                        .foregroundStyle(Theme.teal)
+                        .accessibilityHidden(true)
+                }
                 VStack(alignment: .leading, spacing: 1) {
                     Text("SnapSiphon")
                         .font(Theme.rounded(22, weight: .bold))
                         .foregroundStyle(Theme.textPrimary)
+                        .lineLimit(1).minimumScaleFactor(0.6)
                     Text("Encrypted photo backup")
                         .font(Theme.mono(10)).foregroundStyle(Theme.textSecondary)
                 }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isHeader)
             }
-            Spacer()
+            if !typeSize.isAccessibilitySize { Spacer() }
             statusPill
+                .accessibilityLabel("Status")
+                .accessibilityValue(engine.spokenStatus)
         }
     }
 
@@ -103,26 +119,32 @@ struct DashboardView: View {
         }
     }
 
-    // MARK: Configured — fills the screen, no scrolling
+    // MARK: Configured — fills the screen, scrolling only for large text
 
     private var configuredBody: some View {
         VStack(spacing: 12) {
-            // The ring eats the remaining vertical space so it stays the hero.
-            MediaBackupRing(
-                fileProgress: overallProgress,
-                segments: MediaBackupRing.build(engine.storedSegments),
-                centerTitle: ringTitle)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .padding(.horizontal, 20)
-                .padding(.top, 4)
+            FittingScrollView {
+                VStack(spacing: 12) {
+                    if typeSize.isAccessibilitySize { header }
+                    // The ring eats the remaining vertical space so it stays the hero.
+                    MediaBackupRing(
+                        fileProgress: overallProgress,
+                        segments: MediaBackupRing.build(engine.storedSegments),
+                        centerTitle: ringTitle)
+                        .frame(maxWidth: .infinity, minHeight: Self.minimumRingHeight, maxHeight: .infinity)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 4)
 
-            mediaLegend
+                    mediaLegend
 
-            // Live-ticking so speed / ETA / "last backup" stay current each second.
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                middleSection(now: context.date)
+                    // Live-ticking so speed / ETA / "last backup" stay current each second.
+                    TimelineView(.periodic(from: .now, by: 1)) { context in
+                        middleSection(now: context.date)
+                    }
+                }
             }
 
+            // Outside the scroll view: the main action is always on screen.
             controls
         }
         .padding(.horizontal, 16)
@@ -180,24 +202,38 @@ struct DashboardView: View {
 
     private var verticalLegend: some View {
         VStack(spacing: 4) {
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
-                ForEach(legendRows) { row in
-                    GridRow {
-                        HStack(spacing: 6) {
-                            RoundedRectangle(cornerRadius: 2).fill(row.kind.color)
-                                .frame(width: 9, height: 9)
-                            Text(row.kind.label)
-                                .font(Theme.rounded(13, weight: .semibold))
-                                .foregroundStyle(Theme.textPrimary)
+            if typeSize.isAccessibilitySize {
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(legendRows) { row in
+                        VStack(alignment: .leading, spacing: 2) {
+                            legendName(row)
+                            legendCount(row)
+                            legendBytes(row)
                         }
-                        .gridColumnAlignment(.leading)
-                        Text(row.total.map { "\(Format.count(row.count))/\(Format.count($0))" }
-                             ?? Format.count(row.count))
-                            .font(Theme.mono(11)).foregroundStyle(Theme.textSecondary)
-                            .gridColumnAlignment(.trailing)
-                        Text(Format.bytes(row.bytes))
-                            .font(Theme.mono(11)).foregroundStyle(Theme.textTertiary)
-                            .gridColumnAlignment(.trailing)
+                        .accessibilityElement(children: .ignore)
+                        .accessibilityLabel(row.kind.label)
+                        .accessibilityValue(legendSpokenValue(row))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+                    ForEach(legendRows) { row in
+                        // Modifiers on a GridRow apply to each cell, so the
+                        // first cell speaks for the whole row.
+                        GridRow {
+                            legendName(row)
+                                .gridColumnAlignment(.leading)
+                                .accessibilityElement(children: .ignore)
+                                .accessibilityLabel(row.kind.label)
+                                .accessibilityValue(legendSpokenValue(row))
+                            legendCount(row)
+                                .gridColumnAlignment(.trailing)
+                                .accessibilityHidden(true)
+                            legendBytes(row)
+                                .gridColumnAlignment(.trailing)
+                                .accessibilityHidden(true)
+                        }
                     }
                 }
             }
@@ -210,6 +246,33 @@ struct DashboardView: View {
         }
     }
 
+    private func legendName(_ row: LegendRow) -> some View {
+        HStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 2).fill(row.kind.color)
+                .frame(width: 9, height: 9)
+            Text(row.kind.label)
+                .font(Theme.rounded(13, weight: .semibold))
+                .foregroundStyle(Theme.textPrimary)
+        }
+    }
+
+    private func legendCount(_ row: LegendRow) -> some View {
+        Text(row.total.map { "\(Format.count(row.count))/\(Format.count($0))" }
+             ?? Format.count(row.count))
+            .font(Theme.mono(11)).foregroundStyle(Theme.textSecondary)
+    }
+
+    private func legendBytes(_ row: LegendRow) -> some View {
+        Text(Format.bytes(row.bytes))
+            .font(Theme.mono(11)).foregroundStyle(Theme.textTertiary)
+    }
+
+    private func legendSpokenValue(_ row: LegendRow) -> String {
+        let count = row.total.map { "\(Format.count(row.count)) of \(Format.count($0))" }
+            ?? Format.count(row.count)
+        return "\(count) backed up, \(Format.bytes(row.bytes))"
+    }
+
     /// Mid-run strip: REMAINING counts per kind — the number that matters
     /// while lanes are chewing through the queue.
     private var compactLegend: some View {
@@ -219,13 +282,18 @@ struct DashboardView: View {
             (.clip, s.remainingClips), (.video, s.remainingVideos),
             (.hiddenVideo, s.remainingHiddenVideos),
         ].filter { $0.1 > 0 }
-        return HStack(spacing: 10) {
+        return AdaptiveStack(spacing: 10) {
             Text(remaining.isEmpty ? "finishing" : "left")
                 .font(Theme.mono(10)).foregroundStyle(Theme.textTertiary)
             ForEach(remaining, id: \.0) { kind, count in
                 HStack(spacing: 4) {
                     RoundedRectangle(cornerRadius: 2).fill(kind.color)
                         .frame(width: 8, height: 8)
+                    // Stacked, there is room to name each kind, not just colour it.
+                    if typeSize.isAccessibilitySize {
+                        Text(kind.label)
+                            .font(Theme.mono(11)).foregroundStyle(Theme.textPrimary)
+                    }
                     Text(Format.count(count))
                         .font(Theme.mono(11)).foregroundStyle(Theme.textSecondary)
                         .lineLimit(1)
@@ -233,6 +301,10 @@ struct DashboardView: View {
                 }
             }
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(remaining.isEmpty ? "Finishing" : "Left to back up")
+        .accessibilityValue(remaining.map { "\($0.0.label): \(Format.count($0.1))" }.joined(separator: ", "))
+        .accessibilityAddTraits(.updatesFrequently)
     }
 
     // MARK: Middle section — status panel + live gauges
@@ -286,18 +358,21 @@ struct DashboardView: View {
         Button { engine.backUpNow() } label: {
             HStack(spacing: 12) {
                 Image(systemName: "sparkles")
-                    .font(.system(size: 20, weight: .semibold)).foregroundStyle(.black)
+                    .font(Theme.text(20, weight: .semibold)).foregroundStyle(.black)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(readyLine)
                         .font(Theme.rounded(15, weight: .bold)).foregroundStyle(.black)
-                        .lineLimit(1).minimumScaleFactor(0.7)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1).minimumScaleFactor(0.7)
                     Text("Tap to back them up now")
-                        .font(.system(size: 12)).foregroundStyle(.black.opacity(0.65))
+                        .font(Theme.text(12)).foregroundStyle(.black.opacity(0.65))
                 }
                 Spacer(minLength: 0)
                 Image(systemName: "arrow.up.circle.fill")
-                    .font(.system(size: 24)).foregroundStyle(.black.opacity(0.8))
+                    .font(Theme.text(24)).foregroundStyle(.black.opacity(0.8))
+                    .accessibilityHidden(true)
             }
+            .multilineTextAlignment(.leading)
             .padding(14)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -322,10 +397,12 @@ struct DashboardView: View {
     private var uploadStreams: some View {
         let lanes = engine.uploadLanes.isEmpty ? [UploadSlot?.none] : engine.uploadLanes
         return VStack(spacing: 5) {
-            HStack {
+            AdaptiveStack {
                 Text("\(lanes.count) UPLOAD LANE\(lanes.count == 1 ? "" : "S")")
                     .font(Theme.mono(9, weight: .medium)).tracking(1.5).foregroundStyle(Theme.teal)
-                Spacer()
+                    .accessibilityLabel("\(lanes.count) upload lane\(lanes.count == 1 ? "" : "s")")
+                    .accessibilityAddTraits(.isHeader)
+                if !typeSize.isAccessibilitySize { Spacer() }
                 Text("\(Format.count(engine.sessionUploaded)) done · \(Format.bytes(engine.sessionBytes))")
                     .font(Theme.mono(9)).foregroundStyle(Theme.textTertiary)
             }
@@ -335,7 +412,7 @@ struct DashboardView: View {
                     UploadRow(filename: slot.filename, byteSize: slot.byteSize,
                               progress: slot.progress, kind: slot.kind, phase: slot.phase)
                 } else {
-                    UploadRow(filename: "idle", byteSize: 0, progress: 0, kind: .photo)
+                    UploadRow(filename: "idle", byteSize: 0, progress: 0, kind: .photo, isIdle: true)
                         .opacity(0.35)
                 }
             }
@@ -348,12 +425,14 @@ struct DashboardView: View {
 
     @ViewBuilder private func gaugeRow(now: Date) -> some View {
         if isRunning {
-            HStack(spacing: 8) {
+            AdaptiveStack(spacing: 8) {
                 GaugePill(systemImage: "gauge.with.dots.needle.67percent",
-                          value: Format.bytesPerSecond(engine.bytesPerSecond), caption: "speed")
+                          value: Format.bytesPerSecond(engine.bytesPerSecond), caption: "speed", spokenCaption: "Upload speed")
                 GaugePill(systemImage: "clock.badge.checkmark",
                           value: Format.duration(engine.estimatedSecondsRemaining(now: now) ?? .nan),
-                          caption: "eta", accent: Theme.violet)
+                          caption: "eta", accent: Theme.violet,
+                          spokenCaption: "Estimated time left",
+                          spokenValue: Format.spokenDuration(engine.estimatedSecondsRemaining(now: now) ?? .nan))
                 // Live jetsam-relevant footprint — flat means the pipeline streams.
                 GaugePill(systemImage: "memorychip",
                           value: String(format: "%.0f MB", MemoryFootprint.currentMB),
@@ -361,16 +440,18 @@ struct DashboardView: View {
             }
         } else {
             VStack(spacing: 8) {
-                HStack(spacing: 8) {
+                AdaptiveStack(spacing: 8) {
                     GaugePill(systemImage: "clock.arrow.circlepath",
                               value: Format.relative(engine.lastBackupDate, now: now), caption: "last backup")
                     GaugePill(systemImage: "doc",
-                              value: Format.bytes(engine.averageObjectBytes), caption: "avg size", accent: Theme.violet)
+                              value: Format.bytes(engine.averageObjectBytes), caption: "avg size", accent: Theme.violet,
+                              spokenCaption: "Average file size")
                     GaugePill(systemImage: "tray.full",
                               value: Format.bytes(engine.averageObjectBytes * Int64(engine.counts.pending)),
-                              caption: "est. left", accent: .orange)
+                              caption: "est. left", accent: .orange,
+                              spokenCaption: "Estimated data left")
                 }
-                HStack(spacing: 8) {
+                AdaptiveStack(spacing: 8) {
                     GaugePill(systemImage: "photo.stack",
                               value: Format.count(engine.counts.total), caption: "in library")
                     GaugePill(systemImage: "tray.and.arrow.up",
@@ -389,17 +470,21 @@ struct DashboardView: View {
             HStack(spacing: 12) {
                 if spinning {
                     ProgressView().tint(color)
+                        .accessibilityHidden(true)
                 } else {
-                    Image(systemName: icon).font(.system(size: 18)).foregroundStyle(color)
+                    Image(systemName: icon).font(Theme.text(18)).foregroundStyle(color)
+                        .accessibilityHidden(true)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title).font(Theme.rounded(15, weight: .semibold)).foregroundStyle(Theme.textPrimary)
-                        .lineLimit(1)
-                    Text(subtitle).font(.system(size: 12)).foregroundStyle(Theme.textSecondary)
-                        .lineLimit(2)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                    Text(subtitle).font(Theme.text(12)).foregroundStyle(Theme.textSecondary)
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
                 }
                 Spacer(minLength: 0)
             }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(spinning ? .updatesFrequently : [])
         }
     }
 
@@ -441,14 +526,21 @@ struct DashboardView: View {
     // MARK: Not configured
 
     private var notConfiguredBody: some View {
+        FittingScrollView { setupContent }
+    }
+
+    private var setupContent: some View {
         VStack(spacing: 16) {
+            if typeSize.isAccessibilitySize { header }
             Spacer()
             Image(systemName: "lock.shield.fill")
-                .font(.system(size: 54)).foregroundStyle(Theme.teal)
+                .font(Theme.text(54)).foregroundStyle(Theme.teal)
+                .accessibilityHidden(true)
             VStack(spacing: 6) {
                 Text("Let's get set up").font(Theme.rounded(22, weight: .bold)).foregroundStyle(Theme.textPrimary)
+                    .multilineTextAlignment(.center)
                 Text("SnapSiphon needs an encryption key and an S3-compatible bucket before it can protect your photos.")
-                    .font(.system(size: 14)).foregroundStyle(Theme.textSecondary)
+                    .font(Theme.text(14)).foregroundStyle(Theme.textSecondary)
                     .multilineTextAlignment(.center)
             }
             .padding(.horizontal, 8)
@@ -469,15 +561,6 @@ struct DashboardView: View {
     }
 
     private func setupRow(_ icon: String, _ title: String, _ ok: Bool) -> some View {
-        Card {
-            HStack(spacing: 14) {
-                Image(systemName: icon).font(.system(size: 18)).foregroundStyle(Theme.teal).frame(width: 28)
-                Text(title).font(Theme.rounded(16, weight: .semibold)).foregroundStyle(Theme.textPrimary)
-                Spacer()
-                Image(systemName: ok ? "checkmark.circle.fill" : "circle.dashed")
-                    .foregroundStyle(ok ? .green : Theme.textTertiary)
-                Image(systemName: "chevron.right").font(.system(size: 13)).foregroundStyle(Theme.textTertiary)
-            }
-        }
+        SetupRow(icon: icon, title: title, ok: ok)
     }
 }
