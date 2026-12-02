@@ -80,7 +80,7 @@ xcodebuild -project SnapSiphon.xcodeproj -scheme SnapSiphon \
 """
 
 [tasks.test]
-description = "Run the unit suite on an iPhone simulator, then real exported restore scripts on the buckets it saved (needs `age` or Python cryptography)"
+description = "Run the unit suite on an iPhone simulator, then real exported restore scripts on the buckets it saved, then the script's own download and naming checks (needs `age`)"
 # `check` would otherwise run this alongside `build`, and two xcodebuilds in one
 # DerivedData folder fail with "database is locked".
 wait_for = ["build"]
@@ -92,6 +92,7 @@ TEST_RUNNER_SNAPSIPHON_FIXTURES="$fixtures" \
 xcodebuild -project SnapSiphon.xcodeproj -scheme SnapSiphon \
   -destination 'platform=iOS Simulator,name=iPhone 17' -quiet test CODE_SIGNING_ALLOWED=NO
 scripts/check-restore.py "$fixtures"
+scripts/check-restore-script.py "$fixtures"
 """
 
 [tasks."test:live"]

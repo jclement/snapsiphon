@@ -86,7 +86,13 @@ them back. Deterministic for dedup and idempotent uploads; opaque to outsiders.
   Python script (secrets baked in, or prompted for when it runs) uses the newest
   readable checkpoint and journals, verifies each restored or resumed file's
   SHA-256, and needs no SnapSiphon or S3 SDK. Even the checkpoint is just an age
-  file holding SQLite.
+  file holding SQLite. It exits 0 when everything was restored, 1 when some
+  files failed or it had to stop (a download that keeps failing stops it,
+  rather than quietly using an older generation), and 3 when part of the
+  backup's history couldn't be read. Then it restores what it can and ends
+  with a summary of what was left out. Names that differ only in upper and
+  lower case get their own files, as on a Mac or Windows PC they'd overwrite
+  each other.
 - **Egress-free verification.** One tap lists the bucket's blobs and checks
   every backup exists at the expected size — ~10 requests per 10k objects,
   zero downloads.
@@ -203,6 +209,16 @@ This needs `age` or Python's `cryptography` package. A few
 buckets record known limits, where the expected result leaves out hidden
 changes. `scripts/check-old-restore.sh` runs the 0.2.0 and 0.2.6 scripts on
 the same buckets. It needs their git tags, so it isn't part of `mise run check`.
+Buckets those scripts are known to get wrong say why, and are reported as
+known gaps rather than failures.
+
+`scripts/check-restore-script.py` then checks what saved buckets can't: it
+builds small repositories with `age` and serves some files from a local HTTP
+server on 127.0.0.1. A download or listing cut short must be retried, one that
+stays short must fail, a download that keeps failing must stop the restore,
+an unreadable generation, journal or chain must give exit 3 with a summary,
+and names differing only in case or Unicode form must not overwrite each
+other.
 
 ### Live-server tests
 

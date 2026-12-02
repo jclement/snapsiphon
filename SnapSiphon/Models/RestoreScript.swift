@@ -96,6 +96,12 @@ hash, and renames it back to its original filename.
     python3 restore.py --all             # ALSO restore deleted-but-unpurged items
                                          # (disaster mode, e.g. after a library wipe)
 
+Exit status: 0 when everything was restored. 1 when some files failed, or the
+restore stopped (the message says which). 3 when part of the backup's history
+couldn't be read, so files may be missing even though the rest was restored
+(the summary at the end says what was left out). Files already restored are
+kept, and running it again only fetches what's missing.
+
 Requires: python3, plus ONE of: the `age` CLI (brew install age), or the
 Python `cryptography` package (pip3 install cryptography) as a fallback.
 macOS: a python.org install ships without root certificates — run its
@@ -107,8 +113,8 @@ CERTIFICATE_VERIFY_FAILED. The system python3 or Homebrew's python just work.
 import sys
 if sys.version_info < (3, 8):
     sys.exit("This script needs Python 3.8 or newer (you have %d.%d)." % sys.version_info[:2])
-import base64, datetime, hashlib, hmac, json, os, pathlib, re, shutil, sqlite3
-import subprocess, tempfile, time
+import base64, datetime, hashlib, hmac, http.client, json, os, pathlib, re, shutil
+import sqlite3, subprocess, tempfile, time, unicodedata
 import urllib.error, urllib.parse, urllib.request, xml.etree.ElementTree as ET
 
 ENDPOINT   = "\#(endpoint)"
@@ -248,7 +254,8 @@ def _retry(fn, what, attempts=4):
             if e.code not in RETRYABLE_HTTP or i == attempts - 1:
                 raise
             print(f"  transient HTTP {e.code} on {what} — retry {i + 1}/{attempts - 1}", file=sys.stderr)
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as e:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError,
+                ConnectionError, OSError) as e:
             if i == attempts - 1:
                 raise
             print(f"  network hiccup on {what} ({e}) — retry {i + 1}/{attempts - 1}", file=sys.stderr)
@@ -277,7 +284,37 @@ def download(key, dest):
     def go():
         with s3_open("GET", key) as r, open(dest, "wb") as f:
             shutil.copyfileobj(r, f)
+            # A connection that closes early ends the copy without an error,
+            # so a short file has to be caught here.
+            expected = r.headers.get("Content-Length")
+            if expected is not None and f.tell() != int(expected):
+                raise http.client.IncompleteRead(b"", int(expected) - f.tell())
     _retry(go, key.rsplit("/", 1)[-1])
+
+def stop_download(key, e):
+    sys.exit(f"Couldn't download {key} ({e}). Check the connection and run the "
+             "script again. Files already restored are kept.")
+
+def plan_names(todo):
+    """Give every item its own output name, up front and deterministically
+    (sorted by filename then identifier, any collision prefix derived from the
+    stable identifier), so a resumed run maps each item to the SAME file. Names
+    are compared ignoring case and Unicode form, as macOS and Windows do."""
+    plan, used = [], set()
+    def key(n):
+        return unicodedata.normalize("NFC", n).casefold()
+    for lid, it in sorted(todo.items(), key=lambda kv: (kv[1]["filename"], kv[0])):
+        name = safe_name(it["filename"]) or it["uuid"]
+        if key(name) in used:                           # filename collision
+            tag = hashlib.sha256(lid.encode()).hexdigest()
+            base, n = name, 8
+            name = tag[:n] + "-" + base
+            while key(name) in used:
+                n += 4
+                name = (tag[:n] if n <= len(tag) else f"{tag}-{n}") + "-" + base
+        used.add(key(name))
+        plan.append((lid, it, name))
+    return plan
 
 def sha256_file(path):
     h = hashlib.sha256()
@@ -468,15 +505,21 @@ def main():
             sys.exit(f"No checkpoint found under {base}checkpoints/ — nothing to restore.")
 
         # ---- 2. Load the newest READABLE checkpoint (encrypted SQLite).
-        #      A corrupt/undecryptable one falls back to the previous
-        #      generation instead of killing the whole restore. ----
+        #      One that downloads but can't be decrypted or read falls back
+        #      to the previous generation, and the summary says so. A
+        #      download that keeps failing stops instead: falling back then
+        #      would quietly leave out everything newer. ----
+        problems = []   # what this restore had to leave out
         items, gen = None, None
         for candidate in sorted(complete, reverse=True):
             ck_enc, ck_db = tmp / "ckpt.age", tmp / "ckpt.sqlite"
+            ck_enc.unlink(missing_ok=True)
+            ck_db.unlink(missing_ok=True)
             try:
-                ck_enc.unlink(missing_ok=True)
-                ck_db.unlink(missing_ok=True)
                 download(gens[candidate][0], ck_enc)
+            except Exception as e:
+                stop_download(gens[candidate][0], e)
+            try:
                 last_hash = sha256_file(ck_enc)
                 decrypt(ck_enc, ck_db)
                 # Keyed by localIdentifier, NOT blob name: blobs are content-
@@ -501,6 +544,9 @@ def main():
             except Exception as e:
                 print(f"WARNING: checkpoint of generation {candidate} is unreadable ({e}) — "
                       "falling back to the previous generation.", file=sys.stderr)
+                problems.append(f"Generation {candidate} couldn't be read ({e}), so this restore "
+                                "comes from an older one. Anything backed up, changed or deleted "
+                                "since then is missing from it.")
         if items is None:
             sys.exit("No readable checkpoint in any generation — cannot restore.")
         seqs = sorted(s for s in gens[gen] if s > 0)
@@ -515,12 +561,17 @@ def main():
             j_enc, j_json = tmp / f"j{seq}.age", tmp / f"j{seq}.json"
             try:
                 download(gens[gen][seq], j_enc)
+            except Exception as e:
+                stop_download(gens[gen][seq], e)
+            try:
                 raw = j_enc.read_bytes()
                 decrypt(j_enc, j_json)
                 j = json.loads(j_json.read_text())
             except Exception as e:
                 print(f"WARNING: journal {seq} is unreadable ({e}) — skipping it. "
                       "Changes recorded in it will be missing from this restore.", file=sys.stderr)
+                problems.append(f"Journal {seq} of generation {gen} couldn't be read ({e}). "
+                                "Photos it recorded are missing from this restore.")
                 if j_enc.exists():
                     last_hash = sha256_file(j_enc)   # keep later chain checks meaningful
                 continue
@@ -531,6 +582,9 @@ def main():
                 print(f"WARNING: journal {seq} does not chain to its predecessor — "
                       "the repository history has been altered or partially deleted. "
                       "Restoring what's here anyway.", file=sys.stderr)
+                problems.append(f"Journal {seq} of generation {gen} doesn't follow the file before "
+                                "it, so some history is missing or was changed. What's left was "
+                                "restored.")
             last_hash = hashlib.sha256(raw).hexdigest()
             for e in j.get("entries", []):
                 op, u = e.get("op"), e.get("uuid")
@@ -560,17 +614,7 @@ def main():
         else:
             print(f"{len(todo)} items to restore ({len(dele)} deleted, skipped — rerun with --all to include)")
 
-        # Assign every output name up front, deterministically (sorted by
-        # filename then identifier, collision suffix derived from the stable
-        # identifier) — so a resumed run maps every item to the SAME file it
-        # would have gotten the first time.
-        plan, used = [], set()
-        for lid, it in sorted(todo.items(), key=lambda kv: (kv[1]["filename"], kv[0])):
-            name = safe_name(it["filename"]) or it["uuid"]
-            if name in used:                                # filename collision
-                name = hashlib.sha256(lid.encode()).hexdigest()[:8] + "-" + name
-            used.add(name)
-            plan.append((lid, it, name))
+        plan = plan_names(todo)
 
         done, failed = 0, 0
         restored_by_uuid = {}   # shared blobs: decrypt once, copy for twins
@@ -610,6 +654,12 @@ def main():
                 failed += 1
                 print(f"[{i}/{len(plan)}] FAILED {u}: {e}", file=sys.stderr)
     print(f"Done: {done} restored, {failed} failed → {out}")
+    if problems:
+        print("\nWARNING: this restore is incomplete. Some of the backup's history couldn't "
+              "be read:", file=sys.stderr)
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+        sys.exit(3)
     if failed:
         sys.exit(1)
 
