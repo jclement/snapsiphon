@@ -107,16 +107,21 @@ final class AbortRecoveryTests: XCTestCase {
         }
     }
 
+    /// The file failed because an earlier upload couldn't be confirmed as
+    /// cancelled, and the abort's error is kept inside.
     private func assert(_ error: Error?, is fault: FakeBucket.AbortFault,
                         file: StaticString = #filePath, line: UInt = #line) {
+        let cause = (error as? UnsettledEarlierUpload)?.cause
+        XCTAssertNotNil(cause, "Expected UnsettledEarlierUpload, got \(String(describing: error))",
+                        file: file, line: line)
         switch fault {
         case .fail(let status):
-            guard case S3Error.http(status, _)? = error else {
-                return XCTFail("Expected HTTP \(status), got \(String(describing: error))", file: file, line: line)
+            guard case S3Error.http(status, _)? = cause else {
+                return XCTFail("Expected HTTP \(status), got \(String(describing: cause))", file: file, line: line)
             }
         case .drop(let code):
-            XCTAssertEqual((error as? URLError)?.code, code, file: file, line: line)
-        case .hang: XCTFail("A hang has no error", file: file, line: line)
+            XCTAssertEqual((cause as? URLError)?.code, code, file: file, line: line)
+        case .hang, .slow: XCTFail("No error to compare", file: file, line: line)
         }
         if case .fail(409) = fault { return }
         if case .fail(412) = fault { return }
@@ -491,6 +496,91 @@ final class AbortRecoveryTests: XCTestCase {
         XCTAssertEqual(requests.map(\.timeout), [15, 600, 600])
         XCTAssertEqual(index.recordedUploads(destination: upload("").destination).map(\.uploadID),
                        ["0", "2", "3", "5"], "Skipped ones are kept")
+    }
+
+    /// A slow server that would finish the abort. With the setting off the
+    /// file can't go up until it does, so it gets the long timeout, as in
+    /// 1.0.2. With it on, the short one, then a single PUT.
+    func testASlowAbortIsWaitedOnWithTheSettingOff() async throws {
+        for inOnePiece in [false, true] {
+            FakeBucket.reset()
+            let index = try BackupIndex(directory: folder())
+            let old = try add("old", to: index)
+            FakeBucket.with {
+                $0.uploads["old"] = FakeBucket.Upload(key: path(name()))
+                $0.abortFault = { _ in .slow(60) }
+            }
+            try assertStored(try await store(index, limits(inOnePiece: inOnePiece)))
+            XCTAssertEqual(FakeBucket.with { $0.abortRequests.map(\.timeout) }, [inOnePiece ? 15 : 600])
+            XCTAssertEqual(sent.starts, inOnePiece ? 0 : 1)
+            XCTAssertEqual(sent.puts, inOnePiece ? 1 : 0)
+            XCTAssertEqual(index.recordedUploads(destination: old.destination), inOnePiece ? [old] : [])
+        }
+    }
+
+    /// With the setting off, too, only the first harmless abort is waited on.
+    func testWaitsAreLimitedWithTheSettingOff() async throws {
+        let index = try BackupIndex(directory: folder())
+        for id in ["0", "1", "2"] { try add(id, to: index) }
+        FakeBucket.with { $0.abortFault = { _ in .drop(.timedOut) } }
+        let error = await failure { _ = try await store(index, limits(inOnePiece: false)) }
+        assert(error, is: .drop(.timedOut))
+        XCTAssertEqual(FakeBucket.with { $0.abortRequests.map(\.id) }, ["0"])
+        XCTAssertEqual(FakeBucket.with { $0.abortRequests.map(\.timeout) }, [600])
+        XCTAssertEqual(sent, Sent(heads: 1))
+    }
+
+    // MARK: What the user sees
+
+    /// The setting is only suggested when it's off and the file needs it.
+    func testTheErrorSaysAnEarlierUploadCouldNotBeCancelled() async throws {
+        let cases: [(what: String, mayComplete: Bool, limits: UploadLimits, suggests: Bool)] = [
+            ("setting off", false, limits(inOnePiece: false), true),
+            ("too big for one piece", false, limits(inOnePiece: true, maximumSinglePut: 1_500), false),
+            ("may have sent Complete", true, limits(inOnePiece: true), false),
+            ("may have sent Complete, setting off", true, limits(inOnePiece: false), false),
+        ]
+        for (what, mayComplete, limits, suggests) in cases {
+            FakeBucket.reset()
+            let index = try BackupIndex(directory: folder())
+            try add("old", mayComplete: mayComplete, to: index)
+            FakeBucket.with { $0.abortFault = { _ in .fail(500) } }
+            let error = await failure { _ = try await store(index, limits) }
+            assert(error, is: .fail(500))
+            let text = error?.localizedDescription ?? ""
+            let cause = S3Error.http(500, "<Error><Code>Failed</Code></Error>").localizedDescription
+            XCTAssertTrue(text.hasPrefix("An earlier upload of this file couldn't be confirmed as cancelled."), what)
+            XCTAssertTrue(text.hasSuffix(" Details: \(cause)"), "\(what): \(text)")
+            XCTAssertEqual(text.contains("Upload large files in one piece"), suggests, what)
+            XCTAssertEqual(text.contains("at most 5 GB"), suggests, what)
+        }
+    }
+
+    /// Retries, the circuit breaker, pausing and the locked-phone check see
+    /// the cause, and treat it exactly as before.
+    func testEverythingThatInspectsTheErrorSeesTheCause() {
+        let causes: [Error] = [400, 401, 403, 404, 408, 409, 412, 429, 500, 501, 503].map { S3Error.http($0, "") }
+            + [URLError.Code.timedOut, .networkConnectionLost, .cancelled, .badServerResponse].map { URLError($0) }
+            + [CancellationError(), CocoaError(.fileReadNoPermission), S3Error.network("x")]
+        for cause in causes {
+            for wrapped in [UnsettledEarlierUpload(cause: cause),
+                            UnsettledEarlierUpload(cause: cause, onePieceMayHelp: true)] {
+                XCTAssertEqual(S3Client.isTransient(wrapped), S3Client.isTransient(cause), "\(cause)")
+                XCTAssertEqual(S3Client.mayMeanOccupied(wrapped), S3Client.mayMeanOccupied(cause), "\(cause)")
+                XCTAssertEqual(BackupEngine.isCancellation(wrapped), BackupEngine.isCancellation(cause), "\(cause)")
+                for available in [false, true] {
+                    XCTAssertEqual(
+                        DeviceLock.explains(UnsettledEarlierUpload.cause(of: wrapped), protectedDataAvailable: available),
+                        DeviceLock.explains(cause, protectedDataAvailable: available), "\(cause)")
+                }
+                XCTAssertTrue(wrapped.localizedDescription.contains(cause.localizedDescription))
+            }
+        }
+        // The classifiers really do differ across these, so the checks above mean something.
+        XCTAssertTrue(BackupEngine.isCancellation(URLError(.cancelled)))
+        XCTAssertTrue(BackupEngine.isCancellation(CancellationError()))
+        XCTAssertFalse(BackupEngine.isCancellation(URLError(.timedOut)))
+        XCTAssertTrue(DeviceLock.explains(CocoaError(.fileReadNoPermission), protectedDataAvailable: true))
     }
 
     func testCancellingDuringAbortSendsNothingMore() async throws {

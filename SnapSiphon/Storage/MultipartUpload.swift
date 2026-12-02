@@ -20,6 +20,10 @@ struct UploadLimits {
     /// `uploadObject` and the check after a skipped abort must agree on this.
     func usesMultipart(forFileSize size: Int64) -> Bool { size > multipartThreshold }
 
+    /// Whether every file that fits in one PUT is sent that way, as with the
+    /// setting Upload large files in one piece.
+    var sendsLargeFilesInOnePiece: Bool { multipartThreshold >= maximumSinglePut }
+
     /// Part size for a file: the usual one, grown in whole MiB when the file
     /// wouldn't otherwise fit. Every part but the last is this size, which
     /// Cloudflare R2 requires.
@@ -40,6 +44,29 @@ struct UnconfirmedUpload: Error, LocalizedError {
     let cause: Error
 
     var errorDescription: String? { cause.localizedDescription }
+}
+
+/// An earlier multipart upload of this file couldn't be confirmed as
+/// cancelled, so the file wasn't sent. `cause` is the abort's own error.
+/// `isTransient`, `mayMeanOccupied` and the engine's checks look through to
+/// it, so retries, the circuit breaker and pausing treat this exactly as they
+/// would the cause. Only the text the user sees is different.
+struct UnsettledEarlierUpload: Error, LocalizedError {
+    let cause: Error
+    /// Whether turning on Upload large files in one piece could let the file
+    /// through. True only when it would otherwise use multipart, with the
+    /// setting off.
+    var onePieceMayHelp = false
+
+    var errorDescription: String? {
+        let hint = onePieceMayHelp
+            ? " Turning on Upload large files in one piece (Settings → Speed & concurrency) may help if the file is at most 5 GB."
+            : ""
+        return "An earlier upload of this file couldn't be confirmed as cancelled.\(hint) Details: \(cause.localizedDescription)"
+    }
+
+    /// `error`'s cause if it's one of these, otherwise `error` itself.
+    static func cause(of error: Error) -> Error { (error as? Self)?.cause ?? error }
 }
 
 /// Storage answered 403 to starting a multipart upload, then the single PUT
@@ -87,7 +114,8 @@ extension S3Client {
     /// How long storage may take to assemble the parts. Some servers (nanos3)
     /// copy the whole object before they answer.
     private static let completeTimeout: TimeInterval = 600
-    /// Aborting only tidies up, so it isn't worth waiting on for long.
+    /// Aborting only tidies up, so it isn't worth waiting on for long, unless
+    /// a file can't be sent until it's done (see `settleEarlierUploads`).
     private static let abortTimeout: TimeInterval = 15
 
     /// Upload a file of any supported size, retrying transient failures:
@@ -152,14 +180,19 @@ extension S3Client {
     }
 
     /// Make sure no earlier upload to `key` can still complete. Otherwise the
-    /// file could be sent again while storage is still finishing it. Throws if
-    /// that can't be confirmed. If aborting isn't allowed, there's nothing
-    /// more to wait for.
+    /// file could be sent again while storage is still finishing it. Throws
+    /// `UnsettledEarlierUpload` if that can't be confirmed. If aborting isn't
+    /// allowed, there's nothing more to wait for.
     ///
     /// An upload that never sent Complete can't create an object, so failing
     /// to abort it doesn't throw. Its error is returned instead, and then the
     /// file may only be sent with a single PUT (see `requireSinglePut`).
     /// Another multipart upload could leave more parts behind on every try.
+    ///
+    /// Its abort gets the short timeout only when large files are sent in one
+    /// piece, as only then can the file still go up if the abort fails. With
+    /// the setting off, a failed abort fails the file, so it gets as long as
+    /// any other: a slow server that would have finished costs a whole run.
     ///
     /// Pass the returned error back in for each name tried for the same file.
     /// It's kept, and other uploads that never sent Complete aren't waited on.
@@ -173,10 +206,13 @@ extension S3Client {
                 skipped.append(upload)
                 continue
             }
-            let timeout = looksHarmless ? Self.abortTimeout : Self.completeTimeout
+            let isShort = looksHarmless && limits.sendsLargeFilesInOnePiece
+            let timeout = isShort ? Self.abortTimeout : Self.completeTimeout
             guard case .unknown(let error) = await abort(upload, timeout: timeout) else { continue }
-            // A cancelled abort also has an unknown result.
-            guard looksHarmless, (error as? URLError)?.code != .cancelled else { throw error }
+            // A cancelled abort also has an unknown result. It stays as it is,
+            // so it's seen as a pause.
+            if (error as? URLError)?.code == .cancelled { throw error }
+            guard looksHarmless else { throw UnsettledEarlierUpload(cause: error) }
             try Task.checkCancellation()
             unsettled = error
             skipped.append(upload)
@@ -189,20 +225,21 @@ extension S3Client {
         // mark is final, so this order matters.
         for upload in skipped {
             guard !ActiveUploads.contains(upload), ledger?.neverSentComplete(upload) == true else {
-                throw unsettled
+                throw UnsettledEarlierUpload(cause: unsettled)
             }
         }
         return unsettled
     }
 
-    /// Throws `unsettled`, the error from `settleEarlierUploads`, if this file
-    /// would use multipart. Don't treat it as a failed upload. Nothing was
-    /// sent, and an abort's 409 or 412 doesn't mean the key is taken.
+    /// Throws `UnsettledEarlierUpload` around `unsettled`, the error from
+    /// `settleEarlierUploads`, if this file would use multipart. Don't treat
+    /// it as a failed upload. Nothing was sent, and an abort's 409 or 412
+    /// doesn't mean the key is taken.
     func requireSinglePut(of fileURL: URL, after unsettled: Error?) throws {
         guard let unsettled,
               limits.usesMultipart(forFileSize: try Self.fileSize(of: fileURL)) else { return }
         try Task.checkCancellation()
-        throw unsettled
+        throw UnsettledEarlierUpload(cause: unsettled, onePieceMayHelp: !limits.sendsLargeFilesInOnePiece)
     }
 
     /// Discard whatever earlier runs left at this destination. Stops at the
@@ -287,7 +324,8 @@ extension S3Client {
                                           bytesPerSecond: bytesPerSecond,
                                           onRetry: onRetry, progress: progress)
             try Task.checkCancellation()
-            // Later runs rely on this being saved before Complete is sent.
+            // Later runs rely on this being saved, durably, before Complete is
+            // sent (see `markMayComplete`).
             try ledger?.markMayComplete(upload)
         } catch {
             // Completion hasn't been asked for, so nothing can have been stored.

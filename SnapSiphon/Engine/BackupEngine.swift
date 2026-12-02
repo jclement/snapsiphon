@@ -567,6 +567,15 @@ final class BackupEngine: ObservableObject {
                  limits: settings.uploadLimits(), ledger: ledger)
     }
 
+    /// Whether a file's failure means it was paused rather than failed.
+    /// URLSession reports task cancellation as URLError.cancelled, not
+    /// CancellationError, so both count. Looks through
+    /// `UnsettledEarlierUpload` to its cause.
+    nonisolated static func isCancellation(_ error: Error) -> Bool {
+        let cause = UnsettledEarlierUpload.cause(of: error)
+        return cause is CancellationError || (cause as? URLError)?.code == .cancelled
+    }
+
     func testConnection() async -> Result<Void, Error> {
         guard let client = makeClient() else {
             return .failure(S3Error.badConfig)
@@ -2177,15 +2186,14 @@ final class BackupEngine: ObservableObject {
             }
             refreshCounts()
         } catch {
-            // URLSession surfaces task cancellation as URLError.cancelled, not
-            // CancellationError — treat both as a quiet pause, not a failure.
-            let cancelled = error is CancellationError || (error as? URLError)?.code == .cancelled
+            let cancelled = Self.isCancellation(error)
             // Before anything else is made of it: a locked phone can also make
             // a photo look missing. Only try again in this run if it's still
             // locked, as it'll wait for the unlock. Otherwise leave it for the
             // next run, so a lasting error can't repeat endlessly.
             let available = canUsePlaintext
-            if !cancelled, DeviceLock.explains(error, protectedDataAvailable: available) {
+            if !cancelled, DeviceLock.explains(UnsettledEarlierUpload.cause(of: error),
+                                               protectedDataAvailable: available) {
                 index.postpone(rid, lastError: record.lastError)
                 if !available { postponedByLock.insert(rid) }
                 endSlot(rid)

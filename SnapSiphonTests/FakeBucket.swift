@@ -35,6 +35,10 @@ final class FakeBucket: URLProtocol {
         case fail(Int)
         case drop(URLError.Code)
         case hang
+        /// Storage takes this many seconds to answer, without the test
+        /// waiting. With a shorter timeout the client gives up, as URLSession
+        /// would. Otherwise the abort works.
+        case slow(TimeInterval)
     }
 
     struct State {
@@ -219,7 +223,7 @@ final class FakeBucket: URLProtocol {
             let timeout = request.timeoutInterval
             Self.with { $0.abortRequests.append((id, timeout)) }
             Self.with { $0.beforeAbort }?(id)
-            send(Self.with { Self.abort(&$0, id: id) })
+            send(Self.with { Self.abort(&$0, id: id, timeout: timeout) })
         case "HEAD":
             let failed = Self.with { s -> Bool in
                 s.heads += 1
@@ -419,13 +423,14 @@ final class FakeBucket: URLProtocol {
         }
     }
 
-    private static func abort(_ s: inout State, id: String) -> Reply {
+    private static func abort(_ s: inout State, id: String, timeout: TimeInterval) -> Reply {
         s.aborts += 1
         switch s.abortFault?(id) {
         case .fail(let status): return .status(status, "<Error><Code>Failed</Code></Error>")
         case .drop(let code): return .drop(URLError(code))
         case .hang: return .never
-        case nil: break
+        case .slow(let seconds) where seconds > timeout: return .drop(URLError(.timedOut))
+        case .slow, nil: break
         }
         if s.refuseAbort { return .status(403, "<Error><Code>AccessDenied</Code></Error>") }
         if let upload = s.uploads[id] { s.abortedKeys.append(upload.key) }

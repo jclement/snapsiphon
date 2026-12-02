@@ -528,7 +528,7 @@ final class S3Client {
     /// append-only bucket or key. 403 also covers bad credentials and quotas,
     /// so callers must look at the key itself before believing it.
     static func mayMeanOccupied(_ error: Error) -> Bool {
-        guard case S3Error.http(let code, _) = error else { return false }
+        guard case S3Error.http(let code, _) = UnsettledEarlierUpload.cause(of: error) else { return false }
         return code == 403 || code == 409 || code == 412
     }
 
@@ -541,6 +541,7 @@ final class S3Client {
     /// `?versions`), and callers handle it — retrying it three times just
     /// adds seconds of backoff to every such call.
     static func isTransient(_ error: Error) -> Bool {
+        let error = UnsettledEarlierUpload.cause(of: error)
         if case S3Error.http(let code, _) = error {
             return code == 408 || code == 429 || ((500...599).contains(code) && code != 501)
         }

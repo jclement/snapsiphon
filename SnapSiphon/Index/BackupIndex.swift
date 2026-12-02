@@ -1011,6 +1011,10 @@ final class BackupIndex {
     /// be slightly more than the limit until the next upload is recorded.
     func markMayComplete(_ upload: MultipartRecord) throws {
         try queue.sync {
+            // Must stay `durably`. Complete is sent as soon as this returns. If a
+            // power cut lost the mark, the row would say Complete was never
+            // sent, and a later run could send a PUT while storage was still
+            // putting the earlier upload together. No test catches a plain write.
             try db.durably {
                 try db.execThrowing("""
                     INSERT INTO multipart_uploads(uploadID, destination, key, startedAt, mayComplete)
