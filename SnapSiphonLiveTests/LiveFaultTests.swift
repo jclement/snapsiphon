@@ -200,11 +200,22 @@ final class LiveFaultTests: LiveTestCase {
             XCTAssertEqual(got5, recorded.map(\.uploadID),
                            "\(label): the server still has the upload")
 
-            // Part 2 works again, aborting still doesn't.
-            try await proxy.set([abortFault])
+            // Part 2 works again, aborting still doesn't. With the setting
+            // off, the file can't be sent until the abort is settled, so the
+            // app waits as long as for any request (78c3445). A hang is held
+            // here for 20 s, then cut, which is still no clear answer; an
+            // endless one would cost a whole run's timeout.
+            let offFault = label == "timeout"
+                ? ProxyRule(op: "abort", action: "hang", seconds: 20) : abortFault
+            try await proxy.set([offFault])
             for run in 1...2 {
                 let before = try await ops(for: key).count
+                let started = Date()
                 _ = await failure { _ = try await store(file, with: client(limits: small, ledger: index)) }
+                if label == "timeout" {
+                    XCTAssertGreaterThan(Date().timeIntervalSince(started), 19,
+                                         "run \(run): waited past the short abort timeout")
+                }
                 let sent = Array(try await ops(for: key).dropFirst(before))
                 XCTAssertFalse(sent.contains { ["create", "part", "complete", "put"].contains($0) },
                                "\(label) run \(run): \(sent)")
@@ -213,7 +224,9 @@ final class LiveFaultTests: LiveTestCase {
             let got6 = try await pendingUploads().count
             XCTAssertEqual(got6, 1, label)
 
-            // The setting on: one PUT.
+            // The setting on: the abort gets the short timeout (the hang is
+            // endless again), then one PUT.
+            try await proxy.set([abortFault])
             let before = try await ops(for: key).count
             let stored = try await store(file, with: client(limits: small, ledger: index, inOnePiece: true))
             let sent = Array(try await ops(for: key).dropFirst(before))
