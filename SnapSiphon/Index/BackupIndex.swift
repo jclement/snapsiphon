@@ -86,6 +86,7 @@ final class BackupIndex {
             db.exec("ALTER TABLE multipart_uploads ADD COLUMN mayComplete INTEGER NOT NULL DEFAULT 1;")
         }
         try createStoredCopies()
+        try createRepairs()
         // Crash recovery: mid-flight rows go back to pending (blobs from a PUT
         // that finished without being recorded are ignorable orphans).
         db.exec("UPDATE assets SET state='pending' WHERE state='uploading';")
@@ -134,7 +135,7 @@ final class BackupIndex {
     }
 
     /// Tables that must never leave this phone.
-    private static let unpublishedTables = ["chain_attempts", "multipart_uploads", "stored_copies"]
+    private static let unpublishedTables = ["chain_attempts", "multipart_uploads", "stored_copies", "repairs"]
 
     enum ChainError: Error, LocalizedError {
         case positionChanged
@@ -314,6 +315,7 @@ final class BackupIndex {
                     try db.execThrowing("DELETE FROM assets;")
                     try db.execThrowing("DELETE FROM meta;")
                     try db.execThrowing("DELETE FROM stored_copies;")
+                    try db.execThrowing("DELETE FROM repairs;")
                     try db.execThrowing("INSERT INTO assets (\(columns)) SELECT \(columns) FROM temp.replayed_assets;")
                     try db.execThrowing("INSERT INTO meta (key, value) SELECT key, value FROM temp.replayed_meta;")
                     try writeChainPosition(replay.position)
@@ -477,13 +479,22 @@ final class BackupIndex {
     /// either says so, and only a scan or replay clears it. If that's wrong,
     /// it only delays noticing a deletion. `record` was read earlier still, so
     /// its flag only counts if there's no row.
-    func recordUpload(_ record: AssetRecord, exportedAsHidden: Bool) throws {
+    ///
+    /// `contentChecked` says the stored file was read back or written by this
+    /// upload, so it's known to be good. That ends any repair of this photo
+    /// (see "Repairs").
+    func recordUpload(_ record: AssetRecord, exportedAsHidden: Bool,
+                      contentChecked: Bool = false) throws {
         var new = record
         new.hidden = record.hidden || exportedAsHidden
         try queue.sync {
             try db.transaction {
                 try save(new, onUpdate: exportedAsHidden ? ", hidden=1" : "")
                 try setColumn("localSeen", to: 1, for: [record.localIdentifier])
+                if contentChecked {
+                    try db.execThrowing("DELETE FROM repairs WHERE localIdentifier=?;",
+                                        [.text(record.localIdentifier)])
+                }
             }
         }
     }
@@ -669,6 +680,96 @@ final class BackupIndex {
                      + (SELECT COUNT(*) FROM stored_copies WHERE state='uploaded');
                 """))
         }
+    }
+
+    // MARK: Repairs
+
+    // Verify queues a photo whose stored file is missing or the wrong size,
+    // and the file mustn't be trusted again until it's been checked or
+    // replaced. Up to 1.0.3 the only record of that was the row's last error,
+    // which parking, skipping and requeueing overwrite, and then a HEAD
+    // request alone could accept the bad file. `repairs` keeps it until an
+    // upload checks the content. It never goes into a checkpoint.
+
+    private func createRepairs() throws {
+        let exists = db.scalarInt(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='repairs';") > 0
+        if !exists {
+            try db.transaction {
+                try db.execThrowing("CREATE TABLE repairs (localIdentifier TEXT PRIMARY KEY);")
+                try db.execThrowing("""
+                    INSERT OR IGNORE INTO repairs
+                    SELECT localIdentifier FROM assets WHERE lastError LIKE 'Verify:%';
+                    """)
+            }
+        }
+        try db.execThrowing("""
+            CREATE TEMP TRIGGER remove_repair AFTER DELETE ON main.assets BEGIN
+                DELETE FROM repairs WHERE localIdentifier=OLD.localIdentifier;
+            END;
+            """)
+    }
+
+    /// Queue a photo whose stored file Verify found missing or wrong.
+    func requeueForRepair(_ localIdentifier: String, reason: String) {
+        try? queue.sync {
+            try db.transaction {
+                try db.execThrowing("UPDATE assets SET state='pending', lastError=? WHERE localIdentifier=?;",
+                                    [.text(reason), .text(localIdentifier)])
+                try db.execThrowing("INSERT OR IGNORE INTO repairs(localIdentifier) VALUES(?);",
+                                    [.text(localIdentifier)])
+            }
+        }
+    }
+
+    /// Whether this photo's stored file has to be checked before it's trusted.
+    /// Rows marked by a version before 1.0.4 since this one was installed
+    /// only have the old marker.
+    func needsRepair(_ localIdentifier: String) -> Bool {
+        queue.sync {
+            db.scalarInt("""
+                SELECT EXISTS(SELECT 1 FROM repairs WHERE localIdentifier=?1)
+                    OR EXISTS(SELECT 1 FROM assets WHERE localIdentifier=?1 AND lastError LIKE 'Verify:%');
+                """, [.text(localIdentifier)]) == 1
+        }
+    }
+
+    /// An upload just checked or stored a good file. Other photos with the
+    /// same content that are queued for repair use it too, instead of each
+    /// storing another copy (on storage that won't overwrite, a phone without
+    /// its private key can't check the file under the old name, and would run
+    /// out of names). Called while the upload still holds the gate for this
+    /// content, so none of them can start on the old state meanwhile. Each
+    /// stays queued, and its upload then finds this file in place.
+    func settleRepairs(sharing stored: BlobStore.Stored, excluding localIdentifier: String) {
+        guard let ciphertextHash = stored.ciphertextHash else { return }
+        try? queue.sync {
+            try db.transaction {
+                let twins = """
+                    plaintextHash=?1 AND localIdentifier != ?2 AND state NOT IN \(Self.settled)
+                    AND (localIdentifier IN (SELECT localIdentifier FROM repairs) OR lastError LIKE 'Verify:%')
+                    """
+                let waiting = try db.query("SELECT localIdentifier FROM assets WHERE \(twins);",
+                                           [.text(stored.plaintextHash), .text(localIdentifier)]) { $0.text(0) }
+                for id in waiting {
+                    try db.execThrowing("""
+                        UPDATE assets SET uuid=?, byteSize=?, ciphertextHash=?,
+                            lastError='Same content as a file just checked'
+                        WHERE localIdentifier=?;
+                        """, [.text(stored.uuid), .int(stored.encryptedBytes), .text(ciphertextHash), .text(id)])
+                    try db.execThrowing("DELETE FROM repairs WHERE localIdentifier=?;", [.text(id)])
+                }
+            }
+        }
+    }
+
+    /// What the index says about a photo's file right now, for an upload
+    /// that may have waited behind another with the same content.
+    func blobState(_ localIdentifier: String) -> BlobStore.Current? {
+        guard let record = record(for: localIdentifier) else { return nil }
+        return BlobStore.Current(uuid: record.uuid, plaintextHash: record.plaintextHash,
+                                 ciphertextHash: record.ciphertextHash,
+                                 needsRepair: needsRepair(localIdentifier))
     }
 
     // MARK: Journal bookkeeping
@@ -876,12 +977,14 @@ final class BackupIndex {
     }
 
     /// A tombstoned asset is back. It counts as backed up again, unless its
-    /// blob may have been deleted. Then it's queued, and the upload skips
-    /// whatever storage still has.
+    /// blob may have been deleted, or Verify found it bad. Then it's queued,
+    /// and the upload checks whatever storage still has.
     func resurrect(_ localIdentifier: String) {
         queue.sync {
             db.exec("""
-                UPDATE assets SET state=CASE WHEN lastError=? THEN 'pending' ELSE 'uploaded' END,
+                UPDATE assets SET state=CASE
+                        WHEN lastError=? OR localIdentifier IN (SELECT localIdentifier FROM repairs)
+                        THEN 'pending' ELSE 'uploaded' END,
                     deletedAt=NULL, journaled=0
                 WHERE localIdentifier=? AND state='deleted';
                 """, [.text(Self.purgeStarted), .text(localIdentifier)])
@@ -923,6 +1026,7 @@ final class BackupIndex {
                 try db.execThrowing("UPDATE assets SET state='pending', lastError='Destination changed' WHERE state='uploaded';")
                 try db.execThrowing("UPDATE assets SET journaled=0;")
                 try db.execThrowing("DELETE FROM stored_copies;")
+                try db.execThrowing("DELETE FROM repairs;")
                 return uploads
             }
         }
@@ -1220,6 +1324,7 @@ final class BackupIndex {
                 try db.execThrowing("DELETE FROM assets;")
                 try db.execThrowing("DELETE FROM meta;")
                 try db.execThrowing("DELETE FROM stored_copies;")
+                try db.execThrowing("DELETE FROM repairs;")
             }
             db.clearErrorAfterSuccessfulReset()
             outbox.removeAll()

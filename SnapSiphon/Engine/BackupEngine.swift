@@ -1703,12 +1703,12 @@ final class BackupEngine: ObservableObject {
             for r in uploaded {
                 guard let size = remote[r.uuid] else {
                     missing += 1
-                    index.requeue(r.localIdentifier, reason: "Verify: missing from bucket")
+                    index.requeueForRepair(r.localIdentifier, reason: "Verify: missing from bucket")
                     continue
                 }
                 if r.byteSize > 0 && size != r.byteSize {
                     mismatched += 1
-                    index.requeue(r.localIdentifier, reason: "Verify: size mismatch")
+                    index.requeueForRepair(r.localIdentifier, reason: "Verify: size mismatch")
                 } else {
                     ok += 1
                 }
@@ -1842,7 +1842,9 @@ final class BackupEngine: ObservableObject {
         let blobs = BlobStore(client: client, recipients: recipients,
                               identity: keyManager.exportSecret().flatMap { try? Age.Identity(bech32: $0) },
                               work: work, saltHex: salt, shardedLayout: repoSharded,
-                              knownName: { [index] in index?.blobName(forPlaintextHash: $0) })
+                              knownName: { [index] in index?.blobName(forPlaintextHash: $0) },
+                              current: { [index] in index?.blobState($0) },
+                              onChecked: { [index] in index?.settleRepairs(sharing: $1, excluding: $0) })
         let processor = AssetProcessor(photos: photos, client: client, work: work,
                                        blobs: blobs, allowHidden: settings.includeHidden)
 
@@ -2106,9 +2108,10 @@ final class BackupEngine: ObservableObject {
         beginSlot(record)
         do {
             // Verify flagged this blob, so its presence alone proves nothing.
-            // The marker stays on the row until the blob is settled, so a
-            // crash mid-repair can't turn it back into a trusted one.
-            let forceUpload = record.lastError?.hasPrefix("Verify:") ?? false
+            // The flag stays until an upload checks the file (see "Repairs"
+            // in BackupIndex), so a crash, a skip or a filter change mid-repair
+            // can't turn it back into a trusted one.
+            let forceUpload = index.needsRepair(rid)
             var uploaded = record
             uploaded.state = .uploading
             uploaded.uploadedAt = nil
@@ -2151,7 +2154,8 @@ final class BackupEngine: ObservableObject {
             uploaded.plaintextHash = result.plaintextHash
             uploaded.ciphertextHash = result.ciphertextHash.isEmpty ? nil : result.ciphertextHash
             uploaded.journaled = false
-            let isSaved = (try? index.recordUpload(uploaded, exportedAsHidden: result.isHidden)) != nil
+            let isSaved = (try? index.recordUpload(uploaded, exportedAsHidden: result.isHidden,
+                                                   contentChecked: result.contentChecked)) != nil
             guard requireHealthyIndex("recording a completed upload"), isSaved else {
                 runAbortReason = "Local index failed after upload; the unreferenced encrypted blob is safe to ignore, and backup has stopped."
                 endSlot(rid)
@@ -2233,11 +2237,10 @@ final class BackupEngine: ObservableObject {
                 refreshCounts()
                 return
             }
-            // A verify-requeued record keeps its "Verify:" marker across failed
-            // attempts — losing it would let the next attempt's HEAD-skip
-            // re-mark the bad blob as healthy without re-uploading.
+            // A row being repaired says so. The repair flag itself is kept
+            // whatever the row says.
             let reason = cancelled ? "Cancelled" : error.localizedDescription
-            let hadVerify = record.lastError?.hasPrefix("Verify:") ?? false
+            let hadVerify = index.needsRepair(rid)
             index.markFailed(rid, error: hadVerify ? "Verify: retry — \(reason)" : reason)
             endSlot(rid)
             if !cancelled {

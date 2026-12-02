@@ -29,6 +29,9 @@ struct AssetProcessor {
         var alreadyPresent: Bool
         var replacedUUID: String?     // see BlobStore.Stored
         var isHidden: Bool            // see PhotoLibrary.Exported
+        /// The stored file was read back or written by this upload, so it's
+        /// known to be good (not just found by a HEAD request).
+        var contentChecked: Bool
     }
 
     /// Hashes produced in the single encrypt pass: sha256 of the source (for
@@ -104,10 +107,11 @@ struct AssetProcessor {
                       originalBytes: exported.byteSize,
                       filename: exported.filename,
                       plaintextHash: stored.plaintextHash,
-                      ciphertextHash: stored.ciphertextHash ?? record.ciphertextHash ?? "",
+                      ciphertextHash: stored.ciphertextHash ?? stored.recordedCiphertextHash ?? "",
                       alreadyPresent: stored.alreadyPresent,
                       replacedUUID: stored.replacedUUID,
-                      isHidden: exported.isHidden)
+                      isHidden: exported.isHidden,
+                      contentChecked: stored.ciphertextHash != nil)
     }
 
     /// Stream `source` through the age encryptor into `destination`.

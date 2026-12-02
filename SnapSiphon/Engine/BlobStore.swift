@@ -39,7 +39,25 @@ struct BlobStore {
     /// Name the index already uses for this plaintext hash, if any. Keeps new
     /// duplicates away from a primary address that had to be abandoned.
     var knownName: (String) -> String? = { _ in nil }
+    /// What the index says about a photo now (see `Current`), or nil to go by
+    /// the record and flag passed in.
+    var current: (String) -> Current? = { _ in nil }
+    /// Called with a file this upload read back or wrote, before another
+    /// upload of the same content can start (see `BackupIndex.settleRepairs`).
+    var onChecked: (_ localIdentifier: String, _ stored: Stored) -> Void = { _, _ in }
     let gate = BlobGate()
+
+    /// Read once the upload holds the gate for its content. Another upload of
+    /// the same content may have just checked or stored a good copy while
+    /// this one waited, and moved this photo to it. Going by what this upload
+    /// was started with would then store yet another copy.
+    struct Current {
+        var uuid: String
+        var plaintextHash: String?
+        var ciphertextHash: String?
+        /// The stored file must be checked before it's trusted.
+        var needsRepair: Bool
+    }
 
     /// Bounds how many unusable addresses are stepped over for one file.
     static let maximumAlternates = 8
@@ -50,6 +68,9 @@ struct BlobStore {
         var plaintextHash: String
         /// nil when an existing blob was accepted without reading it.
         var ciphertextHash: String?
+        /// For one accepted without reading it, the hash the index already
+        /// had for the file under this name, if any.
+        var recordedCiphertextHash: String? = nil
         var alreadyPresent: Bool
         /// The address given up on when the blob had to go under another
         /// name; rows sharing that content must follow it.
@@ -79,6 +100,7 @@ struct BlobStore {
                 plaintextURL: plaintextURL, plainHash: plainHash, record: record,
                 forceUpload: forceUpload, bytesPerSecond: bytesPerSecond,
                 onPhase: onPhase, onRetry: onRetry, progress: progress)
+            if stored.ciphertextHash != nil { onChecked(record.localIdentifier, stored) }
             await gate.release(plainHash)
             return stored
         } catch {
@@ -92,6 +114,14 @@ struct BlobStore {
                                   onPhase: ((AssetProcessor.Phase) -> Void)?,
                                   onRetry: ((Int, Swift.Error) -> Void)?,
                                   progress: @escaping (Double) -> Void) async throws -> Stored {
+        var record = record
+        var forceUpload = forceUpload
+        if let now = current(record.localIdentifier) {
+            record.uuid = now.uuid
+            record.plaintextHash = now.plaintextHash
+            record.ciphertextHash = now.ciphertextHash
+            forceUpload = now.needsRepair
+        }
         let primary = primaryName(for: record, plainHash: plainHash)
         let encryptedURL = work.encrypted.appendingPathComponent("\(UUID().uuidString).age")
         defer { try? FileManager.default.removeItem(at: encryptedURL) }
@@ -127,6 +157,7 @@ struct BlobStore {
                 // unknown, recorded as 0.
                 return Stored(uuid: name, encryptedBytes: remote.size ?? 0,
                               plaintextHash: plainHash, ciphertextHash: nil,
+                              recordedCiphertextHash: name == record.uuid ? record.ciphertextHash : nil,
                               alreadyPresent: true, replacedUUID: nil)
             }
             // The encrypted file is always larger. If this one is already too

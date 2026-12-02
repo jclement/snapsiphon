@@ -54,7 +54,7 @@ Anything missing or the wrong size is queued, and the **next backup** repairs it
 - **If the copy is bad, or this phone has only public keys** and so can't check it, SnapSiphon uploads a new one. It replaces the old copy where storage allows.
 - **If storage refuses to replace it** (append-only or locked buckets), SnapSiphon stores a good copy under a new name and records that name. The old object stays where it is, and the restore script uses the good copy.
 
-A network error during a check never counts as a bad copy. The item stays flagged until it is repaired, even if the app closes partway through.
+A network error during a check never counts as a bad copy. The item stays flagged until it is repaired, even if the app closes partway through, or it is set aside for a while (by a change to what you back up, say). Identical photos share one stored copy, so once one of them is repaired, the others use the same good copy.
 
 ## Exactly one writer per folder
 
