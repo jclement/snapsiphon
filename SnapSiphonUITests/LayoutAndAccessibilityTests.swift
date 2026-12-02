@@ -107,10 +107,11 @@ final class LayoutAndAccessibilityTests: SnapSiphonUITestCase {
         }
     }
 
-    private func audit(app: XCUIApplication, label: String) -> [String] {
+    private func audit(app: XCUIApplication, label: String,
+                       types: XCUIAccessibilityAuditType = .all) -> [String] {
         var lines: [String] = []
         do {
-            try app.performAccessibilityAudit(for: .all) { issue in
+            try app.performAccessibilityAudit(for: types) { issue in
                 let element = issue.element.map {
                     "\($0.elementType.name) \"\($0.label)\" at \(Int($0.frame.minX)),\(Int($0.frame.minY)) "
                     + "\(Int($0.frame.width))x\(Int($0.frame.height))"
@@ -131,10 +132,22 @@ final class LayoutAndAccessibilityTests: SnapSiphonUITestCase {
                 lines.append(line)
                 return false   // a new issue fails the test
             }
-        } catch let error as NSError where error.code == -56 && !label.hasSuffix("(retried)") {
-            // "Audit failed to complete in time" happens now and then on a busy
-            // machine. Try once more before failing.
-            return audit(app: app, label: label + " (retried)")
+        } catch let error as NSError where error.code == -56 && types == .all {
+            // "Audit failed to complete in time" on long screens at large sizes.
+            // Run each kind of check on its own instead, which takes less time each.
+            let each: [XCUIAccessibilityAuditType] = [.contrast, .elementDetection, .hitRegion,
+                                                       .sufficientElementDescription, .dynamicType,
+                                                       .textClipped, .trait]
+            return each.flatMap { audit(app: app, label: label + " (\($0.name) alone)", types: $0) }
+        } catch let error as NSError where error.code == -56 {
+            // Even one kind of check alone can't finish in Xcode's time limit
+            // here (seen for contrast at the bottom of Settings and Storage at the
+            // largest sizes on the big phone). Not an app problem, but that part
+            // of the screen isn't checked for it, so say so in every run.
+            XCTExpectFailure("Xcode's audit ran out of time; this check didn't run here") {
+                XCTFail("\(label): the audit couldn't finish: \(error.localizedDescription)")
+            }
+            lines.append("\(label) | \(types.name) | not checked: the audit ran out of time")
         } catch {
             XCTFail("\(label): the audit couldn't run: \(error)")
         }

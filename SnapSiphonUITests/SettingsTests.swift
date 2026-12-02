@@ -87,8 +87,7 @@ final class SettingsTests: SnapSiphonUITestCase {
         XCTAssertFalse(app.switches["Photos"].exists, "A failed Face ID unlocked Settings")
 
         app.buttons["Unlock"].tap()
-        Thread.sleep(forTimeInterval: 2)
-        Biometrics.match()
+        Biometrics.match(until: app.switches["Photos"])
         app.switches["Photos"].waitToAppear()
     }
 
@@ -106,8 +105,7 @@ final class SettingsTests: SnapSiphonUITestCase {
 
         // Matching Face ID: the script.
         SettingsScreen.chooseRestoreScript(app, "With secrets baked in")
-        Thread.sleep(forTimeInterval: 2)
-        Biometrics.match()
+        Biometrics.match(until: viewer)
         viewer.waitToAppear()
     }
 
@@ -156,8 +154,7 @@ enum SettingsScreen {
     static func unlock(_ app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
         app.tab("Settings").waitToAppear(file: file, line: line).tap()
         app.staticTexts["Settings locked"].waitToAppear(file: file, line: line)
-        Thread.sleep(forTimeInterval: 2)   // the system prompt comes up by itself
-        Biometrics.match()
+        Biometrics.match(until: app.switches["Photos"])   // the system prompt comes up by itself
         app.switches["Photos"].waitToAppear(file: file, line: line)
     }
 

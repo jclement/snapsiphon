@@ -43,6 +43,18 @@ enum Biometrics {
         notify_post("com.apple.BiometricKit_Sim.fingerTouch.match")
     }
 
+    /// Posts a match every second until `result` appears, because the prompt
+    /// can take a moment to come up and a match posted before it is lost.
+    @discardableResult
+    static func match(until result: XCUIElement, timeout: TimeInterval = 15) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            match()
+            if result.waitForExistence(timeout: 1) { return true }
+        }
+        return result.exists
+    }
+
     static func noMatch() {
         notify_post("com.apple.BiometricKit_Sim.pearl.nomatch")
         notify_post("com.apple.BiometricKit_Sim.fingerTouch.nomatch")
@@ -183,6 +195,7 @@ class SnapSiphonUITestCase: XCTestCase {
     }
 
     func attachText(_ name: String, _ text: String) {
+        print("ATTACHMENT \(name): \(text)")
         let attachment = XCTAttachment(string: text)
         attachment.name = name
         attachment.lifetime = .keepAlways

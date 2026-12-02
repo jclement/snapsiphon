@@ -43,8 +43,7 @@ final class SetupTests: SnapSiphonUITestCase {
         // Dismiss the retry prompt if the system shows one, then try again.
         Setup.dismissAuthenticationPrompt()
         app.buttons["Reveal this phone's secret key"].tap()
-        Thread.sleep(forTimeInterval: 2)
-        Biometrics.match()
+        Biometrics.match(until: app.staticTexts["Save your secret key now"])
         app.staticTexts["Save your secret key now"].waitToAppear()
         // Hidden until asked for, then the real age secret.
         XCTAssertTrue(app.staticTexts["Secret key, hidden"].exists)
@@ -203,6 +202,11 @@ enum Setup {
     /// Cancels a Face ID / Touch ID retry prompt, if one is showing.
     static func dismissAuthenticationPrompt() {
         let cancel = springboard.buttons["Cancel"].firstMatch
-        if cancel.waitForExistence(timeout: 2) { cancel.tap() }
+        guard cancel.waitForExistence(timeout: 2) else { return }
+        cancel.tap()
+        // A new request made while this prompt is still closing is dropped.
+        _ = XCTWaiter().wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: cancel)], timeout: 5)
+        Thread.sleep(forTimeInterval: 1)
     }
 }
