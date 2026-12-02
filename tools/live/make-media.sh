@@ -24,7 +24,7 @@ rm "$out/heic-source.jpg"
 
 # video name seconds bitrate: noisy frames keep the size close to the bitrate.
 video() {
-  ffmpeg -loglevel error -y -f lavfi -i "testsrc2=s=1280x720:r=30,noise=alls=80:allf=t+u" \
+  ffmpeg -loglevel error -y -f lavfi -i "testsrc2=s=1280x720:r=30,noise=alls=80:allf=t+u:all_seed=$RANDOM" \
     -f lavfi -i "sine=frequency=440:sample_rate=44100" -t "$2" \
     -c:v libx264 -preset ultrafast -b:v "$3" -maxrate "$3" -bufsize "$3" -pix_fmt yuv420p \
     -c:a aac -b:a 64k -movflags +faststart "$out/$1"
@@ -32,4 +32,7 @@ video() {
 video clip.mov 3 4M
 # Over the 64 MiB multipart threshold once encrypted, with two 64 MiB parts.
 video big.mov 30 20M
+# Two more, for pausing mid-file and switching the one-piece setting.
+video switch-1.mov 30 20M
+video switch-2.mov 31 20M
 ls -l "$out"

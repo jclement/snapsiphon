@@ -204,6 +204,72 @@ buckets record known limits, where the expected result leaves out hidden
 changes. `scripts/check-old-restore.sh` runs the 0.2.0 and 0.2.6 scripts on
 the same buckets. It needs their git tags, so it isn't part of `mise run check`.
 
+### Live-server tests
+
+`mise run test:live` runs the app's real storage code against a real S3
+server over real HTTPS, on this Mac only. It isn't part of `mise run check`.
+It needs Xcode, XcodeGen, Go, ffmpeg, `age`, and a checkout of
+[nanos3](https://github.com/jclement/nanos3) at `~/Developer/nanos3` (or set
+`NANOS3_SRC`). `tools/live/run.sh` does everything and tears it all down
+afterwards, even when a test fails:
+
+1. Builds nanos3 into a temporary folder without changing its checkout, and
+   prints the commit it used. Builds `tools/live/faultproxy`.
+2. Makes a throwaway CA and a certificate for `127.0.0.1`, valid for two days.
+3. Starts nanos3 on `127.0.0.1` with two buckets: `live`, with a read-write
+   key and an append key (which can't delete, overwrite or abort), and
+   `appendbucket`, which refuses every overwrite and delete. Keys are random
+   for each run. nanos3 has no versioning or Object Lock, so those aren't
+   covered.
+4. Starts the fault proxy in front of it. The app always connects through it.
+   Tests script it over HTTPS to cut, refuse, delay, slow down or lose
+   individual S3 requests (see the comment at the top of
+   `tools/live/faultproxy/main.go`).
+5. Creates a simulator named `ss-live` that trusts only that CA, makes test
+   photos and videos (`tools/live/make-media.sh`), installs the app and gives
+   it Photos access.
+6. Runs the `SnapSiphonLive` scheme (`SnapSiphonLiveTests`). Every test
+   checks the server afterwards: the stored objects, that each decrypts to its
+   original, and the unfinished multipart uploads (from
+   ListMultipartUploads).
+7. Restores the repositories the tests left behind with the scripts the app
+   exported (`tools/live/check-live-restores.py`). Each script runs as a
+   subprocess over HTTPS, once with the `age` CLI and once with Python's
+   `cryptography` and no `age` on the `PATH`. The script trusts the CA through
+   `SSL_CERT_FILE`, and isn't changed.
+8. Deletes the simulator and the temporary folder.
+
+`mise run test:live:large` also uploads and restores a 3 GiB file.
+`LIVE_ONLY="SnapSiphonLiveTests/LiveFaultTests" tools/live/run.sh` runs
+some tests only, and `LIVE_KEEP=1` keeps the temporary folder with the server
+and proxy logs.
+
+The suites:
+
+- `LiveUploadTests`: sizes either side of the 64 MiB multipart threshold,
+  300 MiB in five parts, the one-piece setting, the speed limit.
+- `LiveFaultTests`: cut parts and PUTs, 5xx bursts, resets, slow links, lost
+  Complete and PUT replies, refused multipart starts, a proxy's 413, and the
+  B9.1 recovery cases: unclear aborts with the mark at 0 or 1, and refused
+  aborts. These use multipart above 8 MiB in 5 MiB parts, so they're quick.
+- `LiveRepositoryTests`: repositories written by the app's own index, blob
+  store and repository writer (duplicates, same-name files, a deleted item, a
+  tampered object, the append-only bucket, a take-over by a second phone),
+  left for the restores.
+- `LiveSwitchingTests`: at real sizes, pausing mid-file and switching the
+  one-piece setting each way, a finished upload used after switching, and the
+  test plan's refused-part-and-abort sequence.
+- `LiveEngineTests`: the whole `BackupEngine`, with photos added to the
+  simulator's Photos library: backing up, Verify finding a missing and a
+  wrong-size file and the next backup repairing them, cleanup with and without
+  permission to delete, and pausing mid-file to switch the one-piece setting.
+  **These skip for now.** On the iOS 26.4 and 26.5 simulators,
+  `simctl privacy grant photos` doesn't give the app Photos access (it still
+  reports "not determined"), and a unit test can't answer the system prompt.
+
+A simulator run doesn't replace the release test plan's checks on a real
+iPhone.
+
 The repository format is exercised end-to-end in a harness: a repo built with
 the app's own format code (checkpoint snapshot, chained journals, deletes,
 purges, and a dedup twin sharing one blob) restores correctly through the

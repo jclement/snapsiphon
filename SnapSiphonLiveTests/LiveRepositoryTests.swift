@@ -232,6 +232,42 @@ final class LiveRepositoryTests: LiveTestCase {
                  checks: ["basic"])
     }
 
+    /// The repair half of Verify: one stored file is missing and another is
+    /// the wrong size. Verify (engine code, not run here: see
+    /// LiveEngineTests) re-queues them with its marker, and the next backup
+    /// sends them again: the missing one under its name, the wrong-size one
+    /// replaced in place where storage allows it.
+    func testRepairOfMissingAndWrongSizeObjects() async throws {
+        let fixture = try fixtureFolder("repaired")
+        let p = try phone("repair")
+        try await p.start()
+        let a = try original(fixture, "a.jpg", bytes: 210_000)
+        let b = try original(fixture, "b.mov", mebibytes: 66)
+        let first = try await p.backUp(a, id: "A/L0/001", filename: "IMG_A.JPG")
+        let second = try await p.backUp(b, id: "B/L0/001", filename: "IMG_B.MOV", media: .video)
+        try await p.flush()
+
+        let inspect = inspector()
+        try await inspect.deleteObject(key: blobKey(first.uuid))
+        let junk = dir.appendingPathComponent("junk")
+        try Data(repeating: 9, count: 4096).write(to: junk)
+        try await inspect.putObject(fileURL: junk, key: blobKey(second.uuid), contentType: "application/age")
+
+        let repairedA = try await p.backUp(a, id: "A/L0/001", filename: "IMG_A.JPG", flagged: true)
+        let repairedB = try await p.backUp(b, id: "B/L0/001", filename: "IMG_B.MOV", media: .video, flagged: true)
+        XCTAssertEqual(repairedA.uuid, first.uuid)
+        XCTAssertEqual(repairedB.uuid, second.uuid, "replaced in place")
+        XCTAssertFalse(repairedA.alreadyPresent)
+        XCTAssertFalse(repairedB.alreadyPresent)
+        try await p.flush()
+        let sizes = try await blobs()
+        XCTAssertEqual(sizes[blobKey(second.uuid)], repairedB.encryptedBytes, "the right size again")
+        try await assertDecrypts(key: blobKey(first.uuid), to: a)
+        try await assertDecrypts(key: blobKey(second.uuid), to: b)
+        try await assertNoPendingUploads()
+        try save(fixture, phone: p, normal: [("IMG_A.JPG", a), ("IMG_B.MOV", b)], checks: ["basic"])
+    }
+
     /// Opt-in: a multi-GB file restored by the script too.
     func testMultiGigabyteRestore() async throws {
         guard env.large else { throw XCTSkip("Set LIVE_LARGE=1 for the multi-GB case") }

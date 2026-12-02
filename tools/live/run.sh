@@ -5,6 +5,7 @@
 #   tools/live/run.sh            (mise run test:live)
 #   LIVE_LARGE=1 tools/live/run.sh   also a multi-GB file (mise run test:live:large)
 #   LIVE_ONLY="SnapSiphonLiveTests/LiveUploadTests" tools/live/run.sh   some tests only
+#   LIVE_RUNTIME=com.apple.CoreSimulator.SimRuntime.iOS-26-4 ...   another iOS runtime
 #
 # Builds nanos3 from NANOS3_SRC (default ~/Developer/nanos3) without changing
 # that checkout, makes a throwaway CA, starts nanos3 and tools/live/faultproxy
@@ -156,7 +157,8 @@ for devs in json.load(sys.stdin)["devices"].values():
   xcrun simctl shutdown "$old" >/dev/null 2>&1 || true
   xcrun simctl delete "$old"
 done
-runtime=$(xcrun simctl list runtimes -j | python3 -c '
+runtime=${LIVE_RUNTIME:-}
+[ -n "$runtime" ] || runtime=$(xcrun simctl list runtimes -j | python3 -c '
 import json, sys
 rs = [r for r in json.load(sys.stdin)["runtimes"] if r["isAvailable"] and r["platform"] == "iOS"]
 print(sorted(rs, key=lambda r: [int(x) for x in r["version"].split(".")])[-1]["identifier"])')
@@ -165,7 +167,6 @@ echo "$sim_name is $sim_udid ($runtime)"
 xcrun simctl boot "$sim_udid"
 xcrun simctl bootstatus "$sim_udid" -b >/dev/null
 xcrun simctl keychain "$sim_udid" add-root-cert "$tls/ca.pem"
-xcrun simctl privacy "$sim_udid" grant photos "$bundle_id"
 
 say "Making test videos and photos"
 "$repo/tools/live/make-media.sh" "$live/media"
@@ -175,11 +176,20 @@ cd "$repo"
 xcodegen generate --quiet
 only=()
 for t in ${LIVE_ONLY:-}; do only+=("-only-testing:$t"); done
+derived=$repo/build/live-derived
+xcodebuild -project SnapSiphon.xcodeproj -scheme SnapSiphonLive -destination "id=$sim_udid" \
+  -derivedDataPath "$derived" -quiet build-for-testing CODE_SIGNING_ALLOWED=NO
+# Photos access is granted to the installed app, so the engine tests never
+# meet the system prompt (a grant before installing doesn't stick).
+xcrun simctl install "$sim_udid" "$derived/Build/Products/Debug-iphonesimulator/SnapSiphon.app"
+xcrun simctl privacy "$sim_udid" grant photos "$bundle_id"
+xcrun simctl privacy "$sim_udid" grant photos-add "$bundle_id"
 set +e
 TEST_RUNNER_SNAPSIPHON_LIVE_DIR="$live" \
 xcodebuild -project SnapSiphon.xcodeproj -scheme SnapSiphonLive ${only[@]+"${only[@]}"} \
-  -destination "id=$sim_udid" -derivedDataPath "$repo/build/live-derived" \
-  -resultBundlePath "$live/live.xcresult" -quiet test CODE_SIGNING_ALLOWED=NO 2>&1 \
+  -destination "id=$sim_udid" -derivedDataPath "$derived" \
+  -test-timeouts-enabled YES -default-test-execution-time-allowance 900 -maximum-test-execution-time-allowance 1800 \
+  -resultBundlePath "$live/live.xcresult" -quiet test-without-building CODE_SIGNING_ALLOWED=NO 2>&1 \
   | tee "$live/xcodebuild.log"
 xcode_status=${PIPESTATUS[0]}
 set -e
