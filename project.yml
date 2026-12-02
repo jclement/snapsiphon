@@ -54,6 +54,21 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ca.straybits.snapsiphon.tests
         GENERATE_INFOPLIST_FILE: YES
+  # Run only by `mise run test:live` (tools/live/run.sh), against a local
+  # nanos3. Not in the SnapSiphon scheme, so `mise run check` never runs it,
+  # and each test skips itself without SNAPSIPHON_LIVE_DIR.
+  SnapSiphonLiveTests:
+    type: bundle.unit-test
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SnapSiphonLiveTests
+    dependencies:
+      - target: SnapSiphon
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ca.straybits.snapsiphon.livetests
+        GENERATE_INFOPLIST_FILE: YES
 
 schemes:
   SnapSiphon:
@@ -73,3 +88,11 @@ schemes:
       config: Debug
     archive:
       config: Release
+  SnapSiphonLive:
+    build:
+      targets:
+        SnapSiphon: all
+    test:
+      config: Debug
+      targets:
+        - SnapSiphonLiveTests

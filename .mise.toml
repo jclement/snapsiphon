@@ -94,6 +94,15 @@ xcodebuild -project SnapSiphon.xcodeproj -scheme SnapSiphon \
 scripts/check-restore.py "$fixtures"
 """
 
+[tasks."test:live"]
+description = "Run the app's storage code and real restore scripts against a local nanos3 over HTTPS, with a fault proxy, on simulator ss-live (needs ~/Developer/nanos3, Go, ffmpeg, age)"
+run = "heavy tools/live/run.sh"
+
+[tasks."test:live:large"]
+description = "test:live plus a multi-GB upload and restore (slow, needs several GB free)"
+env = { LIVE_LARGE = "1" }
+run = "heavy tools/live/run.sh"
+
 [tasks.check]
 description = "build + test — the gate before claiming work is done"
 depends = ["build", "test"]
