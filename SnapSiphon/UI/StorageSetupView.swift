@@ -57,7 +57,7 @@ struct StorageSetupView: View {
                 }
 
                 if engine.isRunActive {
-                    Text("A backup is running — pause it before changing storage, so journals and blobs can't split across two destinations.")
+                    Text("A backup, check or clean-up is running — wait for it to finish (or pause the backup) before changing storage, so journals and blobs can't split across two destinations.")
                         .font(Theme.text(12)).foregroundStyle(.orange)
                 }
                 PrimaryButton(title: testing ? "Testing…" : "Save & Test",
@@ -132,7 +132,7 @@ struct StorageSetupView: View {
     }
 
     private static let backupRunningMessage =
-        "Nothing was saved, because a backup is running. Try again when it has finished."
+        "Nothing was saved, because a backup, check or clean-up is running. Try again when it has finished."
 
     /// Not async, so no backup can start between the check and the last save.
     private func commit() throws {

@@ -14,11 +14,14 @@ final class BackupEngine: ObservableObject {
         case scanning
         case preparing   // between scan and upload: repo checks, journal work
         case running
+        case committing  // uploads done, recording them in the repository
         case paused
         case finished
         case failed(String)
 
-        var isActive: Bool { self == .scanning || self == .preparing || self == .running }
+        var isActive: Bool {
+            self == .scanning || self == .preparing || self == .running || self == .committing
+        }
     }
 
     struct LogEntry: Identifiable {
@@ -153,9 +156,6 @@ final class BackupEngine: ObservableObject {
     private var runAbortReason: String?
     /// The previous run while its cancelled tasks finish unwinding.
     private var drainingTask: Task<Void, Never>?
-    /// End-of-run metadata commit. Storage settings stay locked until it has
-    /// finished so a journal can never follow its blobs to a new destination.
-    private var postRunTask: Task<Void, Never>?
     private var meter = ThroughputMeter()
     private let work: WorkFolders
     /// Files put back in the queue because the phone locked, which this run
@@ -305,11 +305,19 @@ final class BackupEngine: ObservableObject {
         max(1, min(settings.parallelUploads, BackupSettings.parallelRange.upperBound))
     }
 
-    /// True while any pipeline/run is active — settings that change the
-    /// destination must not commit mid-run.
+    /// True while any pipeline/run, check or clean-up is active — settings
+    /// that change the destination must not commit mid-run, and none of them
+    /// may start while another is working on the same storage and index.
     var isRunActive: Bool {
         phase.isActive || runTask != nil || pipelineTask != nil ||
-        drainingTask != nil || chainTask != nil || postRunTask != nil
+        drainingTask != nil || chainTask != nil || verifying || cleaningUp
+    }
+
+    /// Why Reload, Reset index or a clean-up can't start now.
+    static let busyMessage = "Wait for the current backup, check or clean-up to finish."
+
+    struct Busy: Error, LocalizedError {
+        var errorDescription: String? { BackupEngine.busyMessage }
     }
 
     /// Tombstones already past the grace period — what enabling automatic
@@ -439,7 +447,7 @@ final class BackupEngine: ObservableObject {
     /// switches don't thrash scans.
     func autoBackupIfDue() {
         guard !demoMode, settings.autoStartOnLaunch, isConfigured, runTask == nil,
-              phase != .scanning, !verifying else { return }
+              phase != .scanning, !verifying, !cleaningUp else { return }
         let last = UserDefaults.standard.double(forKey: Self.lastRunKey)
         if last > 0, Date().timeIntervalSince1970 - last < 30 * 60 { return }
         appendLog("Auto backup — last run more than 30 minutes ago.", .info)
@@ -964,19 +972,35 @@ final class BackupEngine: ObservableObject {
     /// be wiped by a bulk mistake.
     /// Manual "Clean up now" status (garbage-collection box in Settings).
     @Published private(set) var gcStatus: String?
+    /// True while Clean up now runs. It deletes from storage outside any
+    /// backup, so nothing else may start meanwhile: a backup could accept a
+    /// file it's about to delete (see `isRunActive`).
+    @Published private(set) var cleaningUp = false
+
+    #if DEBUG
+    /// Tests stand in for a clean-up's storage work.
+    var cleanupWorkForTesting: (() async -> (freed: Int, freedBytes: Int64, blocked: Int))?
+    #endif
 
     /// Run garbage collection on demand — even when automatic purging is off.
     /// Same grace-period rules as the automatic path: recent deletions are the
     /// accident window and are never touched.
     func garbageCollectNow() async {
-        guard !phase.isActive, runTask == nil, pipelineTask == nil, !verifying else {
-            gcStatus = "✗ Wait for the current run to finish"
+        guard !isRunActive else {
+            gcStatus = "✗ \(Self.busyMessage)"
             return
         }
         guard let index else { return }
+        cleaningUp = true
+        defer { cleaningUp = false }
         gcStatus = "Cleaning up…"
         let tombstones = index.tombstonedIdentifiers().count
-        let stats = await purgeTombstones()
+        let stats: (freed: Int, freedBytes: Int64, blocked: Int)
+        #if DEBUG
+        if let work = cleanupWorkForTesting { stats = await work() } else { stats = await purgeTombstones() }
+        #else
+        stats = await purgeTombstones()
+        #endif
         let waiting = tombstones - stats.freed
         if tombstones == 0 {
             gcStatus = "✓ Nothing to clean up — no deleted backups"
@@ -1405,7 +1429,14 @@ final class BackupEngine: ObservableObject {
     /// success this device owns the chain head (it may append next).
     @discardableResult
     func restoreIndexFromRepo() async -> Bool {
-        await exclusively { await self.performRestoreIndex() }
+        // Called from the attach prompt too, once Back Up Now has stopped to
+        // show it, so only work that's still going counts.
+        guard runTask == nil, pipelineTask == nil, drainingTask == nil, !phase.isActive,
+              !verifying, !cleaningUp else {
+            attachStatus = "✗ \(Self.busyMessage)"
+            return false
+        }
+        return await exclusively { await self.performRestoreIndex() }
     }
 
     private func performRestoreIndex() async -> Bool {
@@ -1663,7 +1694,7 @@ final class BackupEngine: ObservableObject {
     /// first and only writes if it's really bad: in place where storage allows
     /// it, under a new name where it doesn't (see `BlobStore`). ETags are ignored — the repository stores its own hashes.
     func verifyBackups() async {
-        guard !verifying, !phase.isActive, runTask == nil, pipelineTask == nil else { return }
+        guard !verifying, !cleaningUp, !phase.isActive, runTask == nil, pipelineTask == nil else { return }
         guard let index, let client = makeClient() else {
             verifyStatus = "✗ Storage not configured"
             return
@@ -1747,13 +1778,10 @@ final class BackupEngine: ObservableObject {
             let orphans = remote.keys.filter { !referenced.contains($0) }.count
 
             refreshCounts()
-            if missing == 0 && mismatched == 0 {
-                verifyStatus = "✓ \(Format.count(ok)) backups verified — every blob present with the expected size"
-                appendLog("Verify: all \(Format.count(ok)) backups check out.", .success)
-            } else {
-                verifyStatus = "⚠ \(Format.count(ok)) ok · \(missing) missing · \(mismatched) wrong size — re-queued"
-                appendLog("Verify: \(missing) missing, \(mismatched) wrong size — re-queued for upload.", .warning)
-            }
+            let summary = Self.verifySummary(ok: ok, missing: missing, mismatched: mismatched,
+                                             unrecorded: index.unjournaledCount())
+            verifyStatus = summary.status
+            appendLog(summary.log, summary.kind)
             if missingTombstones > 0 {
                 appendLog("Verify: \(missingTombstones) deleted-but-unpurged item\(missingTombstones == 1 ? "" : "s") no longer have a blob (removed outside the app?) — a --all restore would skip them.", .warning)
             }
@@ -1766,6 +1794,22 @@ final class BackupEngine: ObservableObject {
         }
     }
 
+    /// What Verify reports. Files whose upload isn't recorded in storage yet
+    /// can't be restored, so they keep it from saying everything checks out.
+    static func verifySummary(ok: Int, missing: Int, mismatched: Int,
+                              unrecorded: Int) -> (status: String, log: String, kind: LogEntry.Kind) {
+        if missing > 0 || mismatched > 0 {
+            return ("⚠ \(Format.count(ok)) ok · \(missing) missing · \(mismatched) wrong size — re-queued",
+                    "Verify: \(missing) missing, \(mismatched) wrong size — re-queued for upload.", .warning)
+        }
+        if unrecorded > 0 {
+            return ("⚠ \(Format.count(ok)) blobs present with the expected size, but \(unrecordedMessage(unrecorded))",
+                    "Verify: every blob is present, but \(unrecordedMessage(unrecorded))", .warning)
+        }
+        return ("✓ \(Format.count(ok)) backups verified — every blob present with the expected size",
+                "Verify: all \(Format.count(ok)) backups check out.", .success)
+    }
+
     // MARK: Backup run
 
     /// One-tap entry point for the dashboard: scan for new photos, make sure
@@ -1773,7 +1817,7 @@ final class BackupEngine: ObservableObject {
     /// attach prompt when the folder already holds a repository), then upload.
     func backUpNow() {
         guard !demoMode else { return }
-        guard runTask == nil, pipelineTask == nil, phase != .scanning, !verifying else { return }
+        guard runTask == nil, pipelineTask == nil, phase != .scanning, !verifying, !cleaningUp else { return }
         pipelineTask = Task { [weak self] in
             await self?.scan()
             // The repository checks are real network work (LIST + possibly a
@@ -1857,9 +1901,7 @@ final class BackupEngine: ObservableObject {
             // records, so a stale cancellation can't stamp over fresh state.
             await draining?.value
             await self?.runLoop(processor: processor)
-            await MainActor.run { [weak self] in
-                self?.finishRun(generation: generation)
-            }
+            await self?.finishRun(generation: generation)
         }
     }
 
@@ -1867,7 +1909,7 @@ final class BackupEngine: ObservableObject {
     /// re-check the single-writer chain before uploading another blob.
     func resume() {
         guard !demoMode else { return }
-        guard runTask == nil, pipelineTask == nil else { return }
+        guard runTask == nil, pipelineTask == nil, !verifying, !cleaningUp else { return }
         phase = .preparing
         activityDetail = "Checking the repository before resuming…"
         pipelineTask = Task { [weak self] in
@@ -1908,36 +1950,77 @@ final class BackupEngine: ObservableObject {
         }
     }
 
-    private func finishRun(generation: Int) {
+    /// Ends a run once its uploads are done. The run stays active, and the
+    /// dashboard says it's recording the backup, until the end-of-run journal
+    /// has been written: until then a restore can't find what was uploaded,
+    /// so nothing may say the backup finished, and storage settings stay
+    /// locked so a journal can never follow its blobs to a new destination.
+    /// It runs for a paused run too, which stays paused.
+    private func finishRun(generation: Int) async {
         // A paused run drains asynchronously; if the user already resumed, this
         // cleanup belongs to the OLD run and must not touch the new one.
         guard generation == runGeneration else { return }
-        runTask = nil
         waitingReason = nil
         refreshCounts()
         uploadLanes.removeAll()
         bytesPerSecond = 0
-        if let reason = runAbortReason {
-            runAbortReason = nil
-            phase = .failed(reason)
-            appendLog(reason, .error)
-        } else if phase == .running {
-            phase = .finished
-            appendLog(sessionUploaded == 0
-                      ? "Backup finished — everything was already backed up."
-                      : "Backup finished — \(sessionUploaded) uploaded this session.", .success)
-        }
-        if phase == .finished {
+        let abortReason = runAbortReason
+        runAbortReason = nil
+        let completed = await Self.endRun(
+            abortReason: abortReason, wasRunning: phase == .running, uploaded: sessionUploaded,
+            // Includes changes a PREVIOUS run failed to commit (they stay
+            // flagged in the cache until a flush succeeds). In a task of its
+            // own, so pausing the run can't cancel it.
+            commit: { await Task { @MainActor in await self.flushJournal() }.value },
+            uncommitted: { self.index?.unjournaledCount() ?? 0 },
+            show: { phase in
+                // Pause or a newer run may have taken over meanwhile.
+                guard generation == self.runGeneration,
+                      phase == .committing || self.phase == .committing else { return }
+                self.phase = phase
+            },
+            log: { self.appendLog($0, $1) })
+        if generation == runGeneration { runTask = nil }
+        refreshCounts()
+        if completed {
             UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.lastRunKey)
             rescheduleReminder()   // reset only after an actually-successful run
         }
-        // Commit whatever this run changed to the journal chain — including
-        // changes a PREVIOUS run failed to commit (they stay flagged in the
-        // cache until a flush succeeds).
-        postRunTask = Task { [weak self] in
-            _ = await self?.flushJournal()
-            await MainActor.run { [weak self] in self?.postRunTask = nil }
+    }
+
+    static func unrecordedMessage(_ count: Int) -> String {
+        "\(Format.count(count)) change\(count == 1 ? " isn't" : "s aren't") recorded in storage yet, so a restore wouldn't include \(count == 1 ? "it" : "them"). The next backup records \(count == 1 ? "it" : "them")."
+    }
+
+    /// The end of a run, in order: say it's being recorded, commit, then
+    /// decide how it ended from what's still uncommitted. Returns true for a
+    /// run that finished with everything recorded.
+    static func endRun(abortReason: String?, wasRunning: Bool, uploaded: Int,
+                       commit: () async -> Bool, uncommitted: () -> Int,
+                       show: (Phase) -> Void,
+                       log: (String, LogEntry.Kind) -> Void) async -> Bool {
+        let ends = wasRunning || abortReason != nil
+        if ends { show(.committing) }
+        _ = await commit()   // a failure is logged where it happens
+        let left = uncommitted()
+        let unrecorded = left > 0 ? " " + unrecordedMessage(left) : ""
+        if let abortReason {
+            show(.failed(abortReason + unrecorded))
+            log(abortReason + unrecorded, .error)
+            return false
         }
+        guard wasRunning else { return false }   // paused: it stays paused
+        guard left == 0 else {
+            let message = "Backup finished, but not everything is recorded yet." + unrecorded
+            show(.failed(message))
+            log(message, .warning)
+            return false
+        }
+        show(.finished)
+        log(uploaded == 0
+            ? "Backup finished — everything was already backed up."
+            : "Backup finished — \(uploaded) uploaded this session.", .success)
+        return true
     }
 
     // MARK: Per-stream upload slots
@@ -2258,6 +2341,10 @@ final class BackupEngine: ObservableObject {
 
     @discardableResult
     func resetIndex() -> Result<Void, Error> {
+        guard !isRunActive else {
+            appendLog("Local index not cleared. \(Self.busyMessage)", .warning)
+            return .failure(Busy())
+        }
         guard let index else {
             let error = CocoaError(.fileNoSuchFile)
             appendLog("Could not clear local index: \(error.localizedDescription)", .error)

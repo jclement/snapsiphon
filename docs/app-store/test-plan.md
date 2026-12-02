@@ -54,6 +54,10 @@ Keep reference copies of the **unmodified originals** on a separate computer. In
 - [ ] The duplicates are two items in the backup but share one stored file. The server log confirms it was uploaded once.
   - *Automated:* `mise run test:live` (simulator against local nanos3): two items, one object, one PUT in the proxy log (`LiveRepositoryTests`). Files instead of Photos.
 - [ ] The Live Photo's photo and motion clip are both backed up. The iCloud original downloads and backs up.
+- [ ] Edit a second Live Photo (crop it and trim its clip) before its first backup. The restored clip is the original, untrimmed one, named like `IMG_1234.MOV`, not `FullSizeRender.mov`.
+  - *Partly automated:* `PhotoResourceTests` checks which of the resources Photos reports is chosen. Not Photos itself.
+- [ ] At the end of a backup, the dashboard shows **SAVING** (Recording the backup) before **DONE**. Turn off the network during that step: the backup ends with a warning that changes aren't recorded yet, Verify doesn't say everything checks out, and the next backup records them.
+  - *Partly automated:* `RunEndAndGateTests`: the order of the end of a run and the wording, not the engine's own run or the network.
 - [ ] Hidden, favorite, media type and date filters work. Test hidden photos with the Hidden album lock both on and off.
 - [ ] Parallel uploads and the speed limit work, including during multipart uploads.
   - *Partly automated:* `mise run test:live` (simulator against local nanos3): the speed limit over a multipart upload (`LiveUploadTests`). Parallel uploads aren't.
@@ -82,6 +86,8 @@ Keep reference copies of the **unmodified originals** on a separate computer. In
 
 - [ ] Deleting a test photo marks it as deleted but keeps its backup. A normal restore skips it, and `--all` restores it. If the photo is recovered in Photos, SnapSiphon includes it again.
   - *Partly automated:* `mise run test:live` (simulator against local nanos3): an item marked deleted is kept, a normal restore skips it and `--all` restores it. Not deleting or recovering it in Photos.
+- [ ] While **Clean up now** runs, Back Up Now, Resume, Verify, Reload, Reset local index and saving storage settings are all unavailable.
+  - *Automated:* `RunEndAndGateTests` (unit tests), with the clean-up's storage work replaced.
 - [ ] Cleanup waits for the full waiting period and keeps a shared file if another item still needs it. A key that can't delete, or Object Lock, stops cleanup without damaging the backup. If you can't wait that long, mark this **not run**. Don't change the phone's clock on a personal device.
   - *Not automated yet:* `LiveEngineTests` covers this (and Verify) through the whole engine, but skips: the simulator doesn't give the app Photos access from `simctl privacy`, and a unit test can't answer the prompt. nanos3 has no Object Lock.
 - [ ] On a second test phone, import the saved key, choose **Verify match first**, then **Take over this repository**. Check that existing matching files aren't uploaded again. Stop using the first phone, and never let both write to the same folder.
@@ -106,7 +112,7 @@ Use a new computer, or one that's been erased. It must never have had SnapSiphon
 4. [ ] Save the output after removing any private details. It must exit with code 0, say **0 failed** and have no unexplained warnings. Compare the number of restored files with the list. Count both Live Photo files and both duplicates.
    - *Automated:* `mise run test:live` (simulator against local nanos3): exit code 0, "0 failed", no warnings, file counts, both duplicates (`tools/live/check-live-restores.py`). No Live Photo.
 5. [ ] Check every file that should be there, including the files with the same name. Each restored file must be there, even if its name was changed to avoid a clash. Record any name changes.
-   - *Automated:* `mise run test:live` (simulator against local nanos3), including both same-name files under the script's names.
+   - *Automated:* `mise run test:live` (simulator against local nanos3), including both same-name files under the script's names. Names that differ only in upper and lower case, or in Unicode form, are checked by `scripts/check-restore-script.py` in `mise run test`.
 6. [ ] Compare each file's SHA-256 hash and size with its reference copy. **Every one must match exactly.** Check this separately, without relying on the script's own hash check.
    - *Automated:* `mise run test:live` (simulator against local nanos3): hashed by the checker from the originals, not by the script.
 7. [ ] **Open the files**, not just their thumbnails:
@@ -119,7 +125,7 @@ Use a new computer, or one that's been erased. It must never have had SnapSiphon
 8. [ ] Run the command again. It must check and skip the finished files. Damage one restored copy, run it again, and confirm only that file is restored. Interrupt a separate new restore, then run it again and confirm it finishes correctly.
    - *Automated:* `mise run test:live` (simulator against local nanos3): rerun skips everything, a damaged copy is the only file restored again, and a killed restore leaves no bad file and finishes when run again.
 9. [ ] Without exposing secrets, check that a wrong key fails safely and that an altered copy of an encrypted file is rejected. Use copies in a separate test folder only.
-   - *Automated:* `mise run test:live` (simulator against local nanos3): a wrong key restores nothing and exits with an error; an object altered on the server is rejected and the rest restore.
+   - *Automated:* `mise run test:live` (simulator against local nanos3): a wrong key restores nothing and exits with an error; an object altered on the server is rejected and the rest restore. `scripts/check-restore-script.py` in `mise run test`: a cut-short download is retried, a download that keeps failing stops the restore, and an unreadable generation, journal or chain restores what it can and exits 3 with a summary.
 10. [ ] Repeat steps 2 to 7 on another clean computer using Python's `cryptography` package, without the age tool. If you advertise Windows or Linux restores specifically, test those too.
    - *Partly automated:* `mise run test:live` (simulator against local nanos3) runs steps 4–6, 8 and 9 again with `cryptography` and no `age` on the `PATH`, on this Mac, not a clean computer.
 11. [ ] Repeat a restore with the kind of export you didn't use in step 1. Test each type of hardware key on a real device, or don't claim that SnapSiphon's support for it has been tested on hardware.

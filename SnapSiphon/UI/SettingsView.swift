@@ -301,7 +301,7 @@ struct SettingsView: View {
                             .multilineTextAlignment(.leading)
                             .foregroundStyle(engine.isConfigured ? Theme.teal : Theme.textTertiary)
                         }
-                        .disabled(!engine.isConfigured || engine.phase.isActive)
+                        .disabled(!engine.isConfigured || engine.isRunActive)
                         if let status = engine.gcStatus {
                             StatusLine(status)
                         }
@@ -374,7 +374,7 @@ struct SettingsView: View {
                             .multilineTextAlignment(.leading)
                             .foregroundStyle(engine.isConfigured ? Theme.teal : Theme.textTertiary)
                         }
-                        .disabled(!engine.isConfigured || engine.phase.isActive || reloadingIndex)
+                        .disabled(!engine.isConfigured || engine.isRunActive || reloadingIndex)
                         .alert("Replace the local index?", isPresented: $showReloadConfirm) {
                             Button("Reload from repository", role: .destructive) {
                                 Task {
@@ -413,7 +413,7 @@ struct SettingsView: View {
                             .multilineTextAlignment(.leading)
                             .foregroundStyle(engine.isConfigured ? Theme.teal : Theme.textTertiary)
                         }
-                        .disabled(!engine.isConfigured || engine.phase.isActive || engine.verifying)
+                        .disabled(!engine.isConfigured || engine.isRunActive)
                         if engine.verifying {
                             verificationProgressCard
                         } else if let status = engine.verifyStatus {

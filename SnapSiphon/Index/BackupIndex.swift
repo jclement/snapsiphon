@@ -1182,6 +1182,8 @@ final class BackupIndex {
         var uploaded = 0
         var pending = 0
         var failed = 0
+        /// Uploaded, but not yet in a journal, so a restore can't find them.
+        var unrecorded = 0
         var uploadedBytes: Int64 = 0
         var totalBytes: Int64 = 0
     }
@@ -1205,6 +1207,10 @@ final class BackupIndex {
             c.uploaded = Int(db.scalarInt("SELECT COUNT(*) FROM assets WHERE state='uploaded';"))
             c.pending = Int(db.scalarInt("SELECT COUNT(*) FROM assets WHERE state IN ('pending','uploading');"))
             c.failed = Int(db.scalarInt("SELECT COUNT(*) FROM assets WHERE state='failed';"))
+            c.unrecorded = Int(db.scalarInt("""
+                SELECT (SELECT COUNT(*) FROM assets WHERE journaled=0 AND state IN \(Self.settled))
+                     + (SELECT COUNT(*) FROM stored_copies WHERE journaled=0);
+                """))
             c.uploadedBytes = db.scalarInt("SELECT COALESCE(SUM(byteSize),0) FROM assets WHERE state='uploaded';")
             c.totalBytes = db.scalarInt("SELECT COALESCE(SUM(byteSize),0) FROM assets WHERE state != 'deleted';")
             return c

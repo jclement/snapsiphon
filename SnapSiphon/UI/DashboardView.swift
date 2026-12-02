@@ -112,6 +112,7 @@ struct DashboardView: View {
                 case .scanning: Pill(text: "SCANNING", color: .cyan, filled: true)
                 case .preparing: Pill(text: "CHECKING", color: .cyan, filled: true)
                 case .running: Pill(text: "UPLOADING", color: Theme.teal, filled: true)
+                case .committing: Pill(text: "SAVING", color: .cyan, filled: true)
                 case .paused: Pill(text: "PAUSED", color: .orange)
                 case .finished: Pill(text: "DONE", color: .green, filled: true)
                 case .failed: Pill(text: "ERROR", color: .red, filled: true)
@@ -336,6 +337,11 @@ struct DashboardView: View {
                           title: "Checking repository",
                           subtitle: engine.activityDetail ?? "Comparing with the bucket…")
                 gaugeRow(now: now)
+            } else if engine.phase == .committing {
+                infoPanel(icon: "externaldrive.badge.checkmark", color: .cyan, spinning: true,
+                          title: "Recording the backup",
+                          subtitle: "Saving the list of what was uploaded to storage, so a restore can find it…")
+                gaugeRow(now: now)
             } else if let reason = engine.waitingReason {
                 infoPanel(icon: "pause.circle.fill", color: .orange, spinning: true,
                           title: "Waiting", subtitle: reason)
@@ -513,12 +519,14 @@ struct DashboardView: View {
 
     private var idleTitle: String {
         if engine.counts.total == 0 { return "Ready to back up" }
-        return engine.counts.pending > 0 ? "\(Format.count(engine.counts.pending)) waiting" : "Everything backed up"
+        if engine.counts.pending > 0 { return "\(Format.count(engine.counts.pending)) waiting" }
+        return engine.counts.unrecorded > 0 ? "Not recorded yet" : "Everything backed up"
     }
     private var idleSubtitle: String {
         if engine.counts.total == 0 { return "Tap Back Up Now to scan your library and begin." }
-        return engine.counts.pending > 0
-            ? "Tap Back Up Now to encrypt and upload them."
+        if engine.counts.pending > 0 { return "Tap Back Up Now to encrypt and upload them." }
+        return engine.counts.unrecorded > 0
+            ? BackupEngine.unrecordedMessage(engine.counts.unrecorded)
             : "Tap Back Up Now to check for anything new."
     }
 
@@ -531,10 +539,12 @@ struct DashboardView: View {
             PrimaryButton(title: "Scanning…", systemImage: "hourglass", enabled: false) {}
         } else if engine.phase == .paused {
             VStack(spacing: 10) {
-                PrimaryButton(title: "Resume", systemImage: "play.fill") { engine.resume() }
+                PrimaryButton(title: "Resume", systemImage: "play.fill",
+                              enabled: !engine.verifying && !engine.cleaningUp) { engine.resume() }
             }
         } else {
-            PrimaryButton(title: "Back Up Now", systemImage: "arrow.up.circle.fill", enabled: !isBusy) {
+            PrimaryButton(title: "Back Up Now", systemImage: "arrow.up.circle.fill",
+                          enabled: !isBusy && !engine.verifying && !engine.cleaningUp) {
                 engine.backUpNow()
             }
         }

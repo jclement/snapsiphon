@@ -109,6 +109,7 @@ extension BackupEngine {
         case .scanning: return "Scanning library"
         case .preparing: return "Checking repository"
         case .running: return "Uploading"
+        case .committing: return "Recording the backup"
         case .paused: return "Backup paused"
         case .finished: return "Backup finished"
         case .failed: return "Backup stopped with an error"
@@ -121,7 +122,7 @@ extension BackupEngine {
         if repoConflict != nil || waitingReason != nil { return true }
         switch phase {
         case .finished, .failed, .paused: return true
-        case .idle, .scanning, .preparing, .running: return false
+        case .idle, .scanning, .preparing, .running, .committing: return false
         }
     }
 }
