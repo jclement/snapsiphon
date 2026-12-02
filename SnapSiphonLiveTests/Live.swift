@@ -236,7 +236,7 @@ class LiveTestCase: XCTestCase {
         return parser.uploads.filter { $0.key.hasPrefix(p) }
     }
 
-    func assertNoPendingUploads(under prefix: String? = nil, bucket: String = "live", _ message: String = "",
+    func assertNoPendingUploads(_ message: String = "", under prefix: String? = nil, bucket: String = "live",
                                 file: StaticString = #filePath, line: UInt = #line) async throws {
         let left = try await pendingUploads(under: prefix, bucket: bucket)
         XCTAssertEqual(left, [], "Unfinished multipart uploads left behind. \(message)", file: file, line: line)
