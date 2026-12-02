@@ -314,7 +314,7 @@ final class BackupEngine: ObservableObject {
     }
 
     /// Why Reload, Reset index or a clean-up can't start now.
-    static let busyMessage = "Wait for the current backup, check or clean-up to finish."
+    nonisolated static let busyMessage = "Wait for the current backup, check or clean-up to finish."
 
     struct Busy: Error, LocalizedError {
         var errorDescription: String? { BackupEngine.busyMessage }

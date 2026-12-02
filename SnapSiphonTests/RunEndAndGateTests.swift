@@ -109,8 +109,12 @@ final class RunEndAndGateTests: XCTestCase {
     func testNothingElseStartsDuringACleanup() async throws {
         let engine = BackupEngine()
         var release: CheckedContinuation<Void, Never>?
+        var cleanups = 0
         engine.cleanupWorkForTesting = {
-            await withCheckedContinuation { release = $0 }
+            cleanups += 1
+            // Only the first waits, so a second one let through fails the
+            // test instead of hanging it.
+            if cleanups == 1 { await withCheckedContinuation { release = $0 } }
             return (0, 0, 0)
         }
         let cleanup = Task { await engine.garbageCollectNow() }
@@ -136,5 +140,6 @@ final class RunEndAndGateTests: XCTestCase {
         await cleanup.value
         XCTAssertFalse(engine.cleaningUp)
         XCTAssertFalse(engine.isRunActive, "nothing was started behind the clean-up")
+        XCTAssertEqual(cleanups, 1, "only one clean-up ran")
     }
 }
