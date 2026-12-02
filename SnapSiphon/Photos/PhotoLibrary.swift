@@ -138,9 +138,9 @@ final class PhotoLibrary {
                 return
             }
             let resources = PHAssetResource.assetResources(for: asset)
-            let original = resources.first { $0.type == preferred }
-                ?? resources.first { $0.type == .fullSizePhoto || $0.type == .fullSizeVideo }
-                ?? resources.first
+            let types = resources.map(\.type)
+            let original = Self.originalResource(among: types, isVideo: preferred == .video)
+                .map { resources[$0] }
             records.append(LibraryComparisonRecord(
                 localIdentifier: asset.localIdentifier,
                 mediaType: mediaType,
@@ -148,8 +148,7 @@ final class PhotoLibrary {
                 createdAt: asset.creationDate))
 
             if asset.mediaSubtypes.contains(.photoLive),
-               let motion = resources.first(where: { $0.type == .fullSizePairedVideo })
-                    ?? resources.first(where: { $0.type == .pairedVideo }) {
+               let motion = Self.motionResource(among: types).map({ resources[$0] }) {
                 records.append(LibraryComparisonRecord(
                     localIdentifier: AssetRecord.liveMotionIdentifier(for: asset.localIdentifier),
                     mediaType: .other,
@@ -197,13 +196,28 @@ final class PhotoLibrary {
         let asset = try fetchAsset(localIdentifier, allowHidden: allowHidden)
 
         let resources = PHAssetResource.assetResources(for: asset)
-        // Prefer the true original (photo/video) resource.
-        let preferred: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
-        let resource = resources.first { $0.type == preferred }
-            ?? resources.first { $0.type == .fullSizePhoto || $0.type == .fullSizeVideo }
-            ?? resources.first
-        guard let resource else { throw ExportError.noResource }
-        return try await writeResource(resource, of: asset, to: destination)
+        guard let i = Self.originalResource(among: resources.map(\.type),
+                                            isVideo: asset.mediaType == .video) else {
+            throw ExportError.noResource
+        }
+        return try await writeResource(resources[i], of: asset, to: destination)
+    }
+
+    /// Which resource holds the original file: the unedited one where there is
+    /// one, then the edited one. Never adjustment data or any other kind of
+    /// file, even if that's all there is.
+    static func originalResource(among types: [PHAssetResourceType], isVideo: Bool) -> Int? {
+        let order: [PHAssetResourceType] = isVideo
+            ? [.video, .fullSizeVideo]
+            : [.photo, .fullSizePhoto]
+        return order.lazy.compactMap { wanted in types.firstIndex(of: wanted) }.first
+    }
+
+    /// Which resource holds a Live Photo's motion clip: the original
+    /// (`.pairedVideo`), or the edited one if that's all there is.
+    static func motionResource(among types: [PHAssetResourceType]) -> Int? {
+        [PHAssetResourceType.pairedVideo, .fullSizePairedVideo].lazy
+            .compactMap { wanted in types.firstIndex(of: wanted) }.first
     }
 
     /// Export a Live Photo's paired motion clip (the ~3 s video that plays on
@@ -212,10 +226,10 @@ final class PhotoLibrary {
                           allowHidden: Bool = true) async throws -> Exported {
         let asset = try fetchAsset(localIdentifier, allowHidden: allowHidden)
         let resources = PHAssetResource.assetResources(for: asset)
-        let resource = resources.first { $0.type == .fullSizePairedVideo }
-            ?? resources.first { $0.type == .pairedVideo }
-        guard let resource else { throw ExportError.noResource }
-        return try await writeResource(resource, of: asset, to: destination)
+        guard let i = Self.motionResource(among: resources.map(\.type)) else {
+            throw ExportError.noResource
+        }
+        return try await writeResource(resources[i], of: asset, to: destination)
     }
 
     private func fetchAsset(_ localIdentifier: String, allowHidden: Bool) throws -> PHAsset {
