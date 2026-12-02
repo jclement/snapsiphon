@@ -82,16 +82,17 @@ final class PhotoAccessTests: SnapSiphonUITestCase {
         let app = configuredAppWithoutPhotoAccess()
         askForAccess(app, choosing: "Limit Access")
         // The system photo picker: choose one photo, then Done.
-        let picker = app.descendants(matching: .any)
-        let photo = picker.matching(NSPredicate(format: "elementType == %d", XCUIElement.ElementType.image.rawValue))
-            .firstMatch
+        // Its grid cells are images labelled "Photo, <date>".
+        let photo = app.images.matching(NSPredicate(format: "label BEGINSWITH 'Photo,'")).firstMatch
         if !photo.waitForExistence(timeout: 15) {
             attachText("picker", app.debugDescription)
             attachText("springboard", springboard.debugDescription)
             XCTFail("The limited access photo picker didn't appear")
             return
         }
-        photo.tap()
+        // XCUITest reports the remote picker's cells as not hittable, so tap where it is.
+        Thread.sleep(forTimeInterval: 1)
+        photo.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
         let done = app.buttons["Done"]
         done.waitToAppear().tap()
         // iOS may confirm the choice in a second alert.
