@@ -6,6 +6,7 @@ struct SnapSiphonApp: App {
     @StateObject private var engine = BackupEngine()
 
     init() {
+        UITestSupport.resetIfAsked()   // does nothing outside DEBUG simulator builds
         // Global dark, terminal-ish appearance.
         UITabBar.appearance().backgroundColor = UIColor(Theme.surface)
     }

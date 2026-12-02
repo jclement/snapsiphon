@@ -69,6 +69,20 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ca.straybits.snapsiphon.livetests
         GENERATE_INFOPLIST_FILE: YES
+  # Screen-level tests on a simulator: `mise run test:ui` (scripts/ui-tests.sh).
+  SnapSiphonUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SnapSiphonUITests
+    dependencies:
+      - target: SnapSiphon
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: ca.straybits.snapsiphon.uitests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: SnapSiphon
 
 schemes:
   SnapSiphon:
@@ -96,3 +110,13 @@ schemes:
       config: Debug
       targets:
         - SnapSiphonLiveTests
+  # Its own scheme, so `mise run test` and the release tools never run it.
+  SnapSiphonUITests:
+    build:
+      targets:
+        SnapSiphon: all
+        SnapSiphonUITests: [test]
+    test:
+      config: Debug
+      targets:
+        - SnapSiphonUITests

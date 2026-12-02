@@ -103,6 +103,12 @@ description = "test:live plus a multi-GB upload and restore (slow, needs several
 env = { LIVE_LARGE = "1" }
 run = "heavy tools/live/run.sh"
 
+[tasks."test:ui"]
+description = "Run the XCUITest suite on two simulators of its own (smallest and largest iPhone), against a localhost pretend bucket: mise run test:ui [small|large] [Class[/test]]"
+# Not part of `check`: it takes a long time and creates its own simulators.
+wait_for = ["build", "test"]
+run = "scripts/ui-tests.sh"
+
 [tasks.check]
 description = "build + test — the gate before claiming work is done"
 depends = ["build", "test"]

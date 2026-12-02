@@ -55,6 +55,7 @@ struct RootView: View {
             }
         }
         #if DEBUG && targetEnvironment(simulator)
+        .modifier(UITestLinkRecorder())   // only with SNAPSIPHON_UITEST_RECORD_LINKS=1
         .defaultScrollAnchor(DemoMode.scrollAnchor)
         .sheet(isPresented: .constant(DemoMode.screen == .restore)) {
             RestoreScriptViewer(script: RestoreScript.build(
