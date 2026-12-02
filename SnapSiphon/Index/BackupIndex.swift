@@ -1265,11 +1265,22 @@ final class BackupIndex {
         let metaRows: [(String, String)] = try snap.query("SELECT key, value FROM meta;", []) {
             ($0.text(0), $0.text(1))
         }
+        // A tombstone keeps the time it was deleted. Without it, the grace
+        // period never ends, so it could never be cleaned up.
+        let deletions: [(String, Double)] = try snap.query(
+            "SELECT localIdentifier, deletedAt FROM assets WHERE deletedAt IS NOT NULL;", []) {
+                ($0.text(0), $0.double(1))
+            }
         queue.sync {
             db.exec("DELETE FROM assets;")
             db.exec("DELETE FROM meta;")
         }
         for r in rows { upsert(r) }
+        queue.sync {
+            for (id, deletedAt) in deletions {
+                db.exec("UPDATE assets SET deletedAt=? WHERE localIdentifier=?;", [.double(deletedAt), .text(id)])
+            }
+        }
         for (k, v) in metaRows where !ChainMeta.writerLocal.contains(k) { setMeta(k, v) }
     }
 
@@ -1295,10 +1306,41 @@ final class BackupIndex {
                     hidden: e.hidden ?? false)
                 upsert(rec)
             case .delete:
-                if let id = e.localIdentifier {
-                    markDeleted(id, at: iso.date(from: e.at) ?? Date())
-                    markJournaled([id])
+                // A deletion can be the first entry for a photo (deleted
+                // before its upload was committed), and can follow its file to
+                // a new name (a shared file repaired under another name). So
+                // the entry is applied like an add, as a tombstone.
+                guard let id = e.localIdentifier else { break }
+                let deletedAt = iso.date(from: e.at) ?? Date()
+                if var rec = record(for: id) {
+                    if !e.uuid.isEmpty { rec.uuid = e.uuid }
+                    if let filename = e.filename { rec.filename = filename }
+                    if let size = e.size { rec.byteSize = size }
+                    if let hash = e.plaintextHash { rec.plaintextHash = hash }
+                    if let hash = e.ciphertextHash { rec.ciphertextHash = hash }
+                    saveKeepingHidden(rec)
+                    markDeleted(id, at: deletedAt)
+                } else {
+                    upsert(AssetRecord(
+                        localIdentifier: id,
+                        uuid: e.uuid,
+                        state: .deleted,
+                        mediaType: AssetRecord.MediaType(rawValue: e.mediaType ?? "") ?? .other,
+                        filename: e.filename ?? "",
+                        byteSize: e.size ?? 0,
+                        createdAt: e.createdAt.flatMap { iso.date(from: $0) },
+                        uploadedAt: nil,
+                        lastError: nil,
+                        plaintextHash: e.plaintextHash,
+                        ciphertextHash: e.ciphertextHash,
+                        journaled: true,
+                        hidden: e.hidden ?? false))
+                    queue.sync {
+                        db.exec("UPDATE assets SET deletedAt=? WHERE localIdentifier=?;",
+                                [.date(deletedAt), .text(id)])
+                    }
                 }
+                markJournaled([id])
             case .purge:
                 if let id = e.localIdentifier { hardDeleteRecord(id) }
             }

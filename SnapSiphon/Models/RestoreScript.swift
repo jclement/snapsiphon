@@ -541,8 +541,14 @@ def main():
                                   "filename": e.get("filename") or prev.get("filename", ""),
                                   "state": "uploaded",
                                   "hash": e.get("plaintextHash") or prev.get("hash")}
-                elif op == "delete" and lid in items:
-                    items[lid]["state"] = "deleted"
+                elif op == "delete" and (lid in items or e.get("localIdentifier")):
+                    # Can be a photo's first entry (deleted before its upload
+                    # was committed), or follow its file to a new name.
+                    prev = items.get(lid, {})
+                    items[lid] = {"uuid": u or prev.get("uuid"),
+                                  "filename": e.get("filename") or prev.get("filename", ""),
+                                  "state": "deleted",
+                                  "hash": e.get("plaintextHash") or prev.get("hash")}
                 elif op == "purge":
                     items.pop(lid, None)   # blob (or its last reference) gone
 

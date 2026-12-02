@@ -14,7 +14,9 @@ metadata key in the ones the app accepted. It must miss some in the ones the
 app refused, or refusing them wasn't needed.
 
 --script runs another version's script instead (see check-old-restore.sh),
-taking the folder and key from each saved one.
+taking the folder and key from each saved one. A bucket that older scripts are
+known to get wrong says why in its expected.json ("olderScriptsMiss"). Those
+are reported as known gaps, not failures.
 """
 import argparse
 import contextlib
@@ -104,15 +106,23 @@ def main():
     fixtures = sorted(p.parent for p in options.fixtures.glob("*/expected.json"))
     if not fixtures:
         sys.exit("No saved buckets found, so nothing was checked.")
-    results, listings = [], []
+    results, listings, gaps = [], [], []
     for fixture in fixtures:
         listings += check_listings(fixture, options.script)
         expected = json.loads((fixture / "expected.json").read_text())
+        known_gap = options.script and expected.get("olderScriptsMiss")
         for flags, suffix in (([], ""), (["--all"], "WithAll")):
-            results.append(check(fixture, flags, expected["restored" + suffix],
-                                 expected["failed" + suffix], options.script))
+            correct = check(fixture, flags, expected["restored" + suffix],
+                            expected["failed" + suffix], options.script)
+            if not correct and known_gap:
+                print(f"  known gap in this script: {known_gap}")
+                gaps.append(f"{fixture.name} {' '.join(flags)}".strip())
+                continue
+            results.append(correct)
     print(f"Restore script: {sum(results)} of {len(results)} restores correct "
           f"({len(fixtures)} saved buckets, each with and without --all)")
+    if gaps:
+        print(f"Known gaps in this script: {len(gaps)} ({', '.join(gaps)})")
     print(f"Script's own listing code: {sum(listings)} of {len(listings)} saved listings correct")
     if not all(results + listings):
         sys.exit(1)

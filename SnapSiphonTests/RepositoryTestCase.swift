@@ -58,7 +58,8 @@ class RepositoryTestCase: XCTestCase {
     /// to report them instead of leaving them out.
     @discardableResult
     func assertRecovers(_ photos: Set<String>, tombstones: Set<String> = [],
-                        missing: Set<String> = [], _ scenario: String,
+                        missing: Set<String> = [], olderScriptsMiss: String? = nil,
+                        _ scenario: String,
                         file: StaticString = #filePath,
                         line: UInt = #line) async throws -> RepositoryReplay.Result {
         let replay = try await TestPhone.replay(prefix: phone.prefix, key: key)
@@ -66,7 +67,7 @@ class RepositoryTestCase: XCTestCase {
                        file: file, line: line)
         XCTAssertEqual(Set(replay.index.deletedRecords().map(\.localIdentifier)), tombstones,
                        "\(scenario): tombstones", file: file, line: line)
-        try saveFixture(photos, tombstones, missing, scenario)
+        try saveFixture(photos, tombstones, missing, olderScriptsMiss, scenario)
         return replay
     }
 
@@ -81,11 +82,15 @@ class RepositoryTestCase: XCTestCase {
         let failed: Int
         let restoredWithAll: [String: String]
         let failedWithAll: Int
+        /// Why scripts exported by older versions get this bucket wrong, when
+        /// they're known to. check-old-restore.sh reports it instead of failing.
+        let olderScriptsMiss: String?
     }
 
     /// Save this bucket and the script exported for it, for check-restore.py.
     private func saveFixture(_ photos: Set<String>, _ tombstones: Set<String>,
-                             _ missing: Set<String>, _ scenario: String) throws {
+                             _ missing: Set<String>, _ olderScriptsMiss: String?,
+                             _ scenario: String) throws {
         guard let target = ProcessInfo.processInfo.environment["SNAPSIPHON_FIXTURES"] else { return }
         let name = scenario.map { $0.isLetter || $0.isNumber ? $0 : "-" }
         let directory = URL(fileURLWithPath: target).appendingPathComponent(String(name))
@@ -108,7 +113,8 @@ class RepositoryTestCase: XCTestCase {
         }
         let all = photos.union(tombstones)
         let expected = Expected(restored: files(photos), failed: photos.intersection(missing).count,
-                                restoredWithAll: files(all), failedWithAll: all.intersection(missing).count)
+                                restoredWithAll: files(all), failedWithAll: all.intersection(missing).count,
+                                olderScriptsMiss: olderScriptsMiss)
         try JSONEncoder().encode(expected).write(to: directory.appendingPathComponent("expected.json"))
         if !listings.isEmpty {
             try JSONEncoder().encode(listings).write(to: directory.appendingPathComponent("listings.json"))
