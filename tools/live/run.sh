@@ -63,11 +63,14 @@ tls=$live/tls
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
   -subj "/CN=SnapSiphon live tests throwaway CA" \
   -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" \
+  -addext "subjectKeyIdentifier=hash" \
   -keyout "$tls/ca.key" -out "$tls/ca.pem" 2>/dev/null
 openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
   -subj "/CN=127.0.0.1" -keyout "$tls/server.key" -out "$tls/server.csr" 2>/dev/null
 printf '%s\n' "subjectAltName=IP:127.0.0.1,DNS:localhost" "extendedKeyUsage=serverAuth" \
-  "keyUsage=critical,digitalSignature" "basicConstraints=critical,CA:FALSE" > "$tls/ext"
+  "keyUsage=critical,digitalSignature" "basicConstraints=critical,CA:FALSE" \
+  "subjectKeyIdentifier=hash" "authorityKeyIdentifier=keyid,issuer" > "$tls/ext"
+# Python 3.13+ checks strictly and needs the key identifiers.
 openssl x509 -req -in "$tls/server.csr" -CA "$tls/ca.pem" -CAkey "$tls/ca.key" -CAcreateserial \
   -days 2 -extfile "$tls/ext" -out "$tls/server.pem" 2>/dev/null
 
