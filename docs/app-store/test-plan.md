@@ -1,6 +1,6 @@
 # Release test plan
 
-**Not run yet.** This is a plan, not a record of results. Use the exact TestFlight build you plan to submit, on a real iPhone. A simulator or test script doesn't replace these tests.
+**Not run yet.** This is a plan, not a record of results. Use the exact TestFlight build you plan to submit, on a real iPhone. A simulator or test script doesn't replace these tests. Items marked *Simulator* are also covered by `mise run test:ui`. Run them here anyway.
 
 Items marked *Automated* are also checked by `mise run test:live`: the app's storage code on a simulator against a local nanos3 over HTTPS, with a fault proxy, then the exported restore scripts (see "Live-server tests" in the README). That run doesn't replace any test here. Every item still needs the real iPhone and the clean computer.
 
@@ -37,10 +37,15 @@ Keep reference copies of the **unmodified originals** on a separate computer. In
 ### Setup and permissions
 
 - [ ] A clean install creates a key, and it can be saved securely. For a true clean start, use a test phone that has never had the app, because Keychain items may survive deletion.
+  - *Simulator:* `mise run test:ui` checks that first launch creates and lists this phone's key, keeps it across relaunch, and shows the secret only after Face ID. Keychain survival after deleting the app needs a real phone.
 - [ ] Wrong storage details show a useful error and aren't saved unless the tester chooses **Save anyway**. The correct details pass **Save & Test**. A server without HTTPS doesn't work.
+  - *Simulator:* `mise run test:ui` checks a closed localhost port, a refused key and a plain-HTTP server (each shows an error and saves nothing), **Save anyway**, and **Save & Test** against a pretend bucket on 127.0.0.1. A real provider still needs testing here.
 - [ ] Full, limited and denied photo access all behave correctly. Limited access doesn't mark unselected photos as deleted.
+  - *Simulator:* `mise run test:ui` answers the system alert each way and checks what is scanned (all, only the chosen photo, nothing). Not automated: limited access not marking unselected photos as deleted.
 - [ ] Settings locks again when the app goes into the background. Exporting a script with secrets asks for Face ID, Touch ID or the passcode again.
+  - *Simulator:* `mise run test:ui` checks both with simulated Face ID, including a failed match.
 - [ ] The privacy and support links open the right pages. VoiceOver and larger text work on the main screens. The app fits on the smallest and largest supported iPhone screens.
+  - *Simulator:* `mise run test:ui` checks each link's address (without loading it), and every main screen at every text size on the smallest and largest iPhones, with Xcode's accessibility audit. VoiceOver use and the pages themselves stay manual.
 
 ### Backup
 
@@ -64,6 +69,7 @@ Keep reference copies of the **unmodified originals** on a separate computer. In
   - *Automated:* `mise run test:live` (simulator against local nanos3), with nanos3's append key and append-only bucket, including a lost Complete reply. nanos3 treats cancelling as a delete: it refuses the append key's abort with 403 (`LiveFaultTests`).
 - [ ] Turn on **Settings → Speed & concurrency → Upload large files in one piece**, then back up a new file that is over 64 MiB and at most 5 GB once encrypted, and that your server and proxy accept in one request. Start with no unfinished uploads. The server log shows a PUT (more if it was retried) and no multipart requests for that file, and Verify passes. Turn it off and back up another new file over 64 MiB. The log shows a multipart upload, and Verify passes. Changing the setting doesn't ask you to attach, take over or reload, and doesn't write a checkpoint by itself.
   - *Partly automated:* `mise run test:live` (simulator against local nanos3): one PUT with the setting on, multipart with it off, at 70 MiB (`LiveUploadTests`). Not through the Settings screen, and not the attach, reload or checkpoint checks.
+  - *Simulator:* only that the setting can be turned on and off and survives a relaunch is automated. The uploads need real storage.
 - [ ] Use a new file that is over 64 MiB and at most 5 GB once encrypted, on storage that clearly accepts or refuses cancelling an upload. (If the result is unclear, such as a timeout or a 5xx error, and SnapSiphon may already have asked storage to finish the upload, the file should fail with that error and not be sent.) Pause during a multipart upload, turn the setting on and resume. If the first upload had already finished on the server, that copy is used and nothing is sent again. Otherwise the file is sent with a normal PUT. Verify passes either way. Check the server for unfinished uploads. Then pause during a single PUT, turn the setting off and resume. Again, a finished copy is used. Otherwise the file uses multipart. Verify passes either way.
   - *Automated, below the engine:* `mise run test:live` (simulator against local nanos3): paused during a multipart upload then sent with a PUT, paused during a PUT then sent with multipart, and a finished copy used without sending again, at 70 MiB (`LiveSwitchingTests`). The pause is a cancelled upload, as Pause does; the engine itself isn't run.
 - [ ] On separate test storage with sample data, use a proxy that answers 500 to cancelling a multipart upload (a `DELETE` with `uploadId`) and 400 to uploading its second part. With the setting off, back up a new file that is over 64 MiB and at most 5 GB once encrypted, so that it fails. Stop refusing the second part, but keep refusing to cancel. Back up twice more: both fail, and the server log shows no new multipart upload, part or PUT for that file. Turn the setting on and back up again: the file is sent with a PUT (more if it was retried), and Verify passes. Then let cancelling work again and check that a later backup removes the unfinished upload. Skip this if you can't use such a proxy.
@@ -84,6 +90,7 @@ Keep reference copies of the **unmodified originals** on a separate computer. In
 ### Running backups, reminders and updating
 
 - [ ] The app has nothing to buy, and no background backup setting.
+  - *Simulator:* `mise run test:ui` reads every label in Settings for purchases and background backup. Check the App Store listing here.
 - [ ] A backup finishes with the app open and **Keep screen on** turned on. **Auto back up on open** and the **Back Up Now** quick action each start a backup, both when the app was closed and when it was already running.
 - [ ] **Updating from 0.2.6:** before updating, use a phone or Apple test account that has background backups unlocked. Turn that setting on, change several other settings, and put the app in the background so it schedules a task. Then install this build. Leave the phone locked and charging overnight **before opening the app**, and check for crash reports. Then open it twice. It must not crash, and the other settings and the backup must be unchanged. A simulator can't test this.
 - [ ] Reminders appear after the chosen number of days, and stop when turned off. Denying notifications doesn't affect backups.

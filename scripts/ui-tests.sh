@@ -16,6 +16,8 @@
 #
 # While writing tests, UITEST_KEEP=1 keeps the simulator and the build between
 # runs (delete the simulator yourself afterwards: xcrun simctl delete ss-ui-large).
+# UITEST_AUDIT_SURVEY=1 records every accessibility audit issue without failing,
+# to refresh the known list in LayoutAndAccessibilityTests.swift (AuditFindings).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -130,9 +132,10 @@ run_on() {   # run_on NAME DEVICE_TYPE
      TEST_RUNNER_SNAPSIPHON_UITEST_HTTP_PORT=$HTTP_PORT \
      TEST_RUNNER_SNAPSIPHON_UITEST_CLOSED_PORT=$CLOSED_PORT \
      TEST_RUNNER_SNAPSIPHON_UITEST_DEVICE=$name \
+     TEST_RUNNER_SNAPSIPHON_UITEST_AUDIT_SURVEY=${UITEST_AUDIT_SURVEY:-} \
      $LIMIT xcodebuild test-without-building -xctestrun "$XCTESTRUN" \
        -destination "id=$udid" -resultBundlePath "$RESULTS/$name.xcresult" \
-       ${only[@]+"${only[@]}"} 2>&1 | tee "$RESULTS/$name.log" | grep -E '^(Test Case|Test Suite|\s+Executed|.*error:|.*XCTExpectFailure|\*\* )' ; then
+       ${only[@]+"${only[@]}"} 2>&1 | tee "$RESULTS/$name.log" | grep -E '^(Test Case|Test Suite|\s+Executed|.*error:|.*Expected failure|\*\* )' ; then
     :
   fi
   if ! grep -q '\*\* TEST EXECUTE SUCCEEDED \*\*' "$RESULTS/$name.log"; then

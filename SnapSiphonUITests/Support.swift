@@ -13,6 +13,8 @@ enum TestEnvironment {
     static var httpPort: String? { value("HTTP_PORT") }
     /// A localhost port nothing listens on.
     static var closedPort: String { value("CLOSED_PORT") ?? "1" }
+    /// Record every audit issue without failing, to refresh `AuditFindings`.
+    static var auditSurvey: Bool { value("AUDIT_SURVEY") == "1" }
     /// ss-ui-small or ss-ui-large.
     static var device: String { value("DEVICE") ?? "unknown" }
 

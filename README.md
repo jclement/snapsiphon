@@ -270,6 +270,24 @@ The suites:
 A simulator run doesn't replace the release test plan's checks on a real
 iPhone.
 
+`mise run test:ui` runs the XCUITest suite (`SnapSiphonUITests`, its own
+scheme) on two simulators it creates and deletes: `ss-ui-small` (iPhone SE 3rd
+generation, the smallest supported iPhone) and `ss-ui-large` (iPhone 17 Pro
+Max). Add `small` or `large` to use one, and a class or `Class/test` to run
+less. It covers first launch and the key, storage errors (a closed localhost
+port, a refused key, a server without HTTPS) and Save anyway, Save & Test,
+full, limited and denied photo access, every Settings control, the one-piece
+upload setting surviving a relaunch, Settings locking again in the background,
+Face ID before exporting a script with secrets, the Help links' addresses, the
+1.0 "nothing to buy" check, demo-mode pause and the activity log, and every
+main screen at every Dynamic Type size with Xcode's accessibility audit.
+Nothing contacts a real server: storage tests use a pretend bucket on
+127.0.0.1 (`scripts/ui-test-storage.py`) with a throwaway certificate only the
+test simulators trust, the photo library gets three generated images, and Face
+ID is simulated. It takes over an hour, so it isn't part of `mise run check`.
+Results and screenshots are in `build/ui-tests`. It doesn't replace the
+real-iPhone checks in `docs/app-store/test-plan.md`, VoiceOver use included.
+
 The repository format is exercised end-to-end in a harness: a repo built with
 the app's own format code (checkpoint snapshot, chained journals, deletes,
 purges, and a dedup twin sharing one blob) restores correctly through the
