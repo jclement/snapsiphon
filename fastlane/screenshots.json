@@ -1,15 +1,15 @@
 {
-  "source": "7a0d4efda6de5cd38acf2f58a6176f98a3e6d3cc2874bd4659277649caec476d",
+  "source": "dbe0fc318e42bc2a1d5f2d4c5519f6e9337fe7ca9bd662300525443c2bb4bb2b",
   "images": {
     "6.3-01-backed-up.png": "1cb69252aa342d3a03a014e04e522c3dd6bda2cc11dc6cb53538f44b8b1bca8d",
     "6.3-02-uploading.png": "731ec5a2d80d12e006545e2ad9004bb0af1bd7f6e0406c1eb382b1bf05d05b71",
-    "6.3-03-restore-script.png": "365f5495331da14a7c7d031bc60f0f5b4b159fd7b90361358a5d81b15a0409a3",
+    "6.3-03-restore-script.png": "a3bc73a0aa8d9e1e47dcbdb8d0d7543b0063b91a7fbc684d8564db67c2328e4c",
     "6.3-04-keys.png": "90f1d9dd4427efabdca459fe45c18454242342d950b9052b0c5249ac4208f0f8",
     "6.3-05-storage.png": "e108ac9e3b1ba9111331b04200c88c04db69a2a5f4254214d22003d82677f954",
     "6.3-06-settings.png": "baee5335476b04acc2373b929497a8d7dc9fd622f47e1c71d4342d447e45d771",
     "6.9-01-backed-up.png": "7b32bf0b5a519fcd54cf346dfa0dc5db22d9d9cf3694ac3e71f34047665bba49",
     "6.9-02-uploading.png": "0676757854b1505bfd2495fbabdfc3b43bce3feb23013a134afa9c61d5e7ce32",
-    "6.9-03-restore-script.png": "1cf242ab82632ea924c15b84da4287a07f696c44dec374440c15d3a5784246c8",
+    "6.9-03-restore-script.png": "f52616296a07eceedd5284de43a049307f580a3a5b39ebd0c2bd2d543f264f57",
     "6.9-04-keys.png": "4d83862a56fdd5606c1ac55b75f991efe93985a9d5fd9c78266e9fb2ad0d083d",
     "6.9-05-storage.png": "0fcc6e7a80b501c6fb8c076b78f7e31a5d46b6359b6784177e1b92c05b1f0d1b",
     "6.9-06-settings.png": "46dbfc55dc7caedf3b52035b20fa1a458ad3914965ce1fa3352a4313e41412a2"
