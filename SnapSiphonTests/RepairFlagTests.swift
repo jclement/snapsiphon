@@ -228,4 +228,39 @@ final class RepairFlagTests: XCTestCase {
             XCTAssertEqual(Set(ids.compactMap { index.record(for: $0)?.byteSize }), [size], mode)
         }
     }
+
+    // MARK: Review 13
+
+    /// Review 13 finding 1. One copy's repair gives the other a good file,
+    /// then the app is killed before the engine's follow-up writes. The
+    /// other photo is then deleted and comes back. It must point at the
+    /// good file throughout, never at the damaged one.
+    func testSharedRepairSurvivesAKillBeforeTheFollowUp() async throws {
+        FakeBucket.with { $0.objects[self.path(self.primary)] = self.damaged }
+        flagged("a")
+        flagged("b")
+        let start = try XCTUnwrap(index.record(for: "a"))
+        let stored = try await blobStore(withIdentity: false)
+            .store(plaintextURL: photo, record: start, forceUpload: true)
+        XCTAssertEqual(stored.uuid, alternate(1))
+        var up = start
+        up.state = .uploaded
+        up.uuid = stored.uuid
+        up.byteSize = stored.encryptedBytes
+        up.ciphertextHash = stored.ciphertextHash
+        up.lastError = nil
+        up.journaled = false
+        try index.recordUpload(up, exportedAsHidden: false, contentChecked: true)
+        // Killed here: repointTwins and updateTwinHashes never run.
+        index = try BackupIndex(directory: dir.appendingPathComponent("index"))
+
+        index.markDeleted("b", at: Date())
+        XCTAssertEqual(index.record(for: "b")?.uuid, alternate(1), "the tombstone")
+        XCTAssertEqual(index.record(for: "b")?.ciphertextHash, stored.ciphertextHash)
+        index.resurrect("b")
+        let back = try XCTUnwrap(index.record(for: "b"))
+        XCTAssertEqual(back.uuid, alternate(1), "back from deletion")
+        XCTAssertTrue(index.unjournaledRecords().contains { $0.localIdentifier == "b" && $0.uuid == alternate(1) },
+                      "the move reaches the next journal")
+    }
 }

@@ -764,6 +764,16 @@ final class BackupIndex {
                             lastError='Same content as a file just checked'
                         WHERE localIdentifier=?;
                         """, [.text(stored.uuid), .int(stored.encryptedBytes), .text(ciphertextHash), .text(id)])
+                    // What checkpoints, deletion and return use must move in
+                    // the same step. If the app is killed before the engine's
+                    // own follow-up, nothing may still point at the bad file
+                    // once the flag is gone.
+                    try db.execThrowing("""
+                        UPDATE stored_copies SET uuid=?, byteSize=?, plaintextHash=?, ciphertextHash=?,
+                            journaled=0
+                        WHERE localIdentifier=?;
+                        """, [.text(stored.uuid), .int(stored.encryptedBytes), .text(stored.plaintextHash),
+                              .text(ciphertextHash), .text(id)])
                     try db.execThrowing("DELETE FROM repairs WHERE localIdentifier=?;", [.text(id)])
                 }
             }
