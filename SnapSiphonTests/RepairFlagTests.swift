@@ -283,4 +283,48 @@ final class RepairFlagTests: XCTestCase {
         }
         XCTAssertEqual(FakeBucket.with { $0.accepted }, [path(alternate(1))], "one copy only")
     }
+
+    /// A repair that stores a good file must move every photo already
+    /// pointing at the old one in the same step as it records itself: a kill
+    /// right after recording must not leave them on the bad file, as nothing
+    /// would move them later. Under a new name (storage won't overwrite), and
+    /// in place (it will, and the file's ciphertext changes).
+    func testRecordingARepairUnderANewNameMovesItsTwins() async throws {
+        try await assertRecordingMovesTwins(overwrites: false)
+    }
+
+    func testRecordingARepairInPlaceUpdatesItsTwins() async throws {
+        try await assertRecordingMovesTwins(overwrites: true)
+    }
+
+    private func assertRecordingMovesTwins(overwrites: Bool) async throws {
+        FakeBucket.reset()
+        FakeBucket.with { $0.objects[self.path(self.primary)] = self.damaged; $0.allowOverwrite = overwrites }
+        flagged("a")
+        flagged("t")
+        index.markDeleted("t", at: Date())   // a deleted copy: settled, so nothing flags it
+        let start = try XCTUnwrap(index.record(for: "a"))
+        let stored = try await blobStore(withIdentity: true)
+            .store(plaintextURL: photo, record: start, forceUpload: true)
+        XCTAssertEqual(stored.uuid, overwrites ? primary : alternate(1))
+        var up = start
+        up.state = .uploaded
+        up.uuid = stored.uuid
+        up.byteSize = stored.encryptedBytes
+        up.ciphertextHash = stored.ciphertextHash
+        up.lastError = nil
+        up.journaled = false
+        // What the engine records, in one call.
+        try index.recordUpload(up, exportedAsHidden: false, contentChecked: true,
+                               movedFrom: stored.replacedUUID, rewroteBlob: !stored.alreadyPresent)
+        index = try BackupIndex(directory: dir.appendingPathComponent("index"))   // killed here
+
+        let twin = try XCTUnwrap(index.record(for: "t"))
+        let store = overwrites ? "overwriting" : "append-only"
+        XCTAssertEqual(twin.uuid, stored.uuid, store)
+        XCTAssertEqual(twin.ciphertextHash, stored.ciphertextHash, store)
+        XCTAssertEqual(twin.byteSize, stored.encryptedBytes, store)
+        XCTAssertTrue(index.unjournaledRecords().contains { $0.localIdentifier == "t" && $0.uuid == stored.uuid },
+                      "\(store): the move reaches the next journal")
+    }
 }

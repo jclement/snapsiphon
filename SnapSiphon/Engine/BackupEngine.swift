@@ -2276,31 +2276,19 @@ final class BackupEngine: ObservableObject {
             uploaded.plaintextHash = result.plaintextHash
             uploaded.ciphertextHash = result.ciphertextHash.isEmpty ? nil : result.ciphertextHash
             uploaded.journaled = false
+            // Twins sharing this content move in the same transaction.
             let isSaved = (try? index.recordUpload(uploaded, exportedAsHidden: result.isHidden,
-                                                   contentChecked: result.contentChecked)) != nil
+                                                   contentChecked: result.contentChecked,
+                                                   movedFrom: result.replacedUUID,
+                                                   rewroteBlob: !result.alreadyPresent)) != nil
             guard requireHealthyIndex("recording a completed upload"), isSaved else {
                 runAbortReason = "Local index failed after upload; the unreferenced encrypted blob is safe to ignore, and backup has stopped."
                 endSlot(rid)
                 return
             }
-            if let old = result.replacedUUID {
-                index.repointTwins(from: old, to: result.uuid,
-                                   plaintextHash: result.plaintextHash,
-                                   ciphertextHash: result.ciphertextHash,
-                                   byteSize: result.encryptedBytes,
-                                   excluding: rid)
+            if result.replacedUUID != nil {
                 appendLog("\(result.filename): the stored copy couldn't be verified and storage won't replace it, so a good copy is kept under a new name.", .warning)
             }
-            if !result.alreadyPresent {
-                // Any write to a content-addressed blob changes its randomized
-                // ciphertext. Keep every twin's stored hashes/size in step.
-                index.updateTwinHashes(uuid: result.uuid,
-                                       plaintextHash: result.plaintextHash,
-                                       ciphertextHash: result.ciphertextHash,
-                                       byteSize: result.encryptedBytes,
-                                       excluding: rid)
-            }
-
             endSlot(rid)
             PewPew.shared.play(result.alreadyPresent ? .dedup : .done)
             consecutiveTransportFailures = 0

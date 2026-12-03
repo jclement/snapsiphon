@@ -492,14 +492,30 @@ final class BackupIndex {
     /// `contentChecked` says the stored file was read back or written by this
     /// upload, so it's known to be good. That ends any repair of this photo
     /// (see "Repairs").
+    ///
+    /// `movedFrom` is the old name of a file that had to go under a new one,
+    /// and `rewroteBlob` says this upload wrote the file (so its ciphertext is
+    /// new). Other stored photos with the same content follow, in the same
+    /// transaction: once this is recorded, nothing would move them later.
     func recordUpload(_ record: AssetRecord, exportedAsHidden: Bool,
-                      contentChecked: Bool = false) throws {
+                      contentChecked: Bool = false, movedFrom oldUUID: String? = nil,
+                      rewroteBlob: Bool = false) throws {
         var new = record
         new.hidden = record.hidden || exportedAsHidden
         try queue.sync {
             try db.transaction {
                 try save(new, onUpdate: exportedAsHidden ? ", hidden=1" : "")
                 try setColumn("localSeen", to: 1, for: [record.localIdentifier])
+                if let hash = record.plaintextHash, let cipher = record.ciphertextHash {
+                    if let oldUUID {
+                        try repoint(from: oldUUID, to: record.uuid, plaintextHash: hash, ciphertextHash: cipher,
+                                    byteSize: record.byteSize, excluding: record.localIdentifier)
+                    }
+                    if rewroteBlob {
+                        try updateHashes(uuid: record.uuid, plaintextHash: hash, ciphertextHash: cipher,
+                                         byteSize: record.byteSize, excluding: record.localIdentifier)
+                    }
+                }
                 if contentChecked {
                     try db.execThrowing("DELETE FROM repairs WHERE localIdentifier=?;",
                                         [.text(record.localIdentifier)])
@@ -925,15 +941,22 @@ final class BackupIndex {
     /// them so the repository metadata follows.
     func updateTwinHashes(uuid: String, plaintextHash: String, ciphertextHash: String,
                           byteSize: Int64, excluding localIdentifier: String) {
-        queue.sync {
-            for table in ["assets", "stored_copies"] {
-                db.exec("""
-                    UPDATE \(table) SET plaintextHash=?, ciphertextHash=?, byteSize=?, journaled=0
-                    WHERE uuid=? AND localIdentifier != ? AND state IN \(Self.settled);
-                    """,
-                    [.text(plaintextHash), .text(ciphertextHash), .int(byteSize),
-                     .text(uuid), .text(localIdentifier)])
-            }
+        try? queue.sync {
+            try updateHashes(uuid: uuid, plaintextHash: plaintextHash, ciphertextHash: ciphertextHash,
+                             byteSize: byteSize, excluding: localIdentifier)
+        }
+    }
+
+    /// Runs on `queue`. A failure sticks in `databaseError`.
+    private func updateHashes(uuid: String, plaintextHash: String, ciphertextHash: String,
+                              byteSize: Int64, excluding localIdentifier: String) throws {
+        for table in ["assets", "stored_copies"] {
+            try db.execThrowing("""
+                UPDATE \(table) SET plaintextHash=?, ciphertextHash=?, byteSize=?, journaled=0
+                WHERE uuid=? AND localIdentifier != ? AND state IN \(Self.settled);
+                """,
+                [.text(plaintextHash), .text(ciphertextHash), .int(byteSize),
+                 .text(uuid), .text(localIdentifier)])
         }
     }
 
@@ -945,16 +968,24 @@ final class BackupIndex {
     func repointTwins(from oldUUID: String, to newUUID: String, plaintextHash: String,
                       ciphertextHash: String, byteSize: Int64,
                       excluding localIdentifier: String) {
-        queue.sync {
-            for table in ["assets", "stored_copies"] {
-                db.exec("""
-                    UPDATE \(table) SET uuid=?, plaintextHash=?, ciphertextHash=?, byteSize=?, journaled=0
-                    WHERE uuid=? AND localIdentifier != ? AND state IN \(Self.settled)
-                      AND (plaintextHash IS NULL OR plaintextHash=?);
-                    """,
-                    [.text(newUUID), .text(plaintextHash), .text(ciphertextHash), .int(byteSize),
-                     .text(oldUUID), .text(localIdentifier), .text(plaintextHash)])
-            }
+        try? queue.sync {
+            try repoint(from: oldUUID, to: newUUID, plaintextHash: plaintextHash,
+                        ciphertextHash: ciphertextHash, byteSize: byteSize, excluding: localIdentifier)
+        }
+    }
+
+    /// Runs on `queue`. A failure sticks in `databaseError`.
+    private func repoint(from oldUUID: String, to newUUID: String, plaintextHash: String,
+                         ciphertextHash: String, byteSize: Int64,
+                         excluding localIdentifier: String) throws {
+        for table in ["assets", "stored_copies"] {
+            try db.execThrowing("""
+                UPDATE \(table) SET uuid=?, plaintextHash=?, ciphertextHash=?, byteSize=?, journaled=0
+                WHERE uuid=? AND localIdentifier != ? AND state IN \(Self.settled)
+                  AND (plaintextHash IS NULL OR plaintextHash=?);
+                """,
+                [.text(newUUID), .text(plaintextHash), .text(ciphertextHash), .int(byteSize),
+                 .text(oldUUID), .text(localIdentifier), .text(plaintextHash)])
         }
     }
 
