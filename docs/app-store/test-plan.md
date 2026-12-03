@@ -56,6 +56,8 @@ Keep reference copies of the **unmodified originals** on a separate computer. In
 - [ ] The Live Photo's photo and motion clip are both backed up. The iCloud original downloads and backs up.
 - [ ] Edit a second Live Photo (crop it and trim its clip) before its first backup. The restored clip is the original, untrimmed one, named like `IMG_1234.MOV`, not `FullSizeRender.mov`.
   - *Partly automated:* `PhotoResourceTests` checks which of the resources Photos reports is chosen. Not Photos itself.
+- [ ] Upgrading from 1.0.3 with a Live Photo that was edited before 1.0.3 backed it up (and one whose edit was reverted since): the backup first shows **Checking edited Live Photos**, then uploads the original clip, and the restore has the original clip. Pause during that step stops it. A Live Photo outside the backup settings (not a favorite with Favorites only on, say) isn't checked or uploaded. A second backup checks nothing again.
+  - *Partly automated:* `OriginalClipsTests`, with Photos stood in for: names first, then hashing, reverted edits, scope, limits per run, pause during a read, no repeats. Not a real upgrade or a real iCloud download.
 - [ ] At the end of a backup, the dashboard shows **SAVING** (Recording the backup) before **DONE**. Turn off the network during that step: the backup ends with a warning that changes aren't recorded yet, Verify doesn't say everything checks out, and the next backup records them.
   - *Partly automated:* `RunEndAndGateTests`: the order of the end of a run and the wording, not the engine's own run or the network.
 - [ ] Hidden, favorite, media type and date filters work. Test hidden photos with the Hidden album lock both on and off.

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Photos
 
@@ -232,23 +233,33 @@ final class PhotoLibrary {
         return try await writeResource(resources[i], of: asset, to: destination)
     }
 
-    /// For `OriginalClips`: whether a Live Photo has been edited, and if so,
-    /// the SHA-256 of its original clip. Edited means Photos holds both the
-    /// original and the edited clip. Anything that can't be read now is
-    /// `.unavailable`, to be looked at again later. `scratch` is a plaintext
-    /// work file, removed before this returns.
-    func originalClipState(localIdentifier: String, allowHidden: Bool,
-                           scratch: URL) async -> OriginalClips.State {
-        guard let asset = try? fetchAsset(localIdentifier, allowHidden: allowHidden) else {
-            return .unavailable
-        }
+    /// For `OriginalClips`: the clips Photos holds now for a Live Photo, or
+    /// nil if it can't be read now (not found, or in the Hidden album while
+    /// that isn't backed up) or has no original clip. Cheap: no data is read.
+    func liveClips(localIdentifier: String, allowHidden: Bool) -> OriginalClips.Clips? {
+        guard let asset = try? fetchAsset(localIdentifier, allowHidden: allowHidden) else { return nil }
         let resources = PHAssetResource.assetResources(for: asset)
-        guard let original = resources.first(where: { $0.type == .pairedVideo }),
-              resources.contains(where: { $0.type == .fullSizePairedVideo }) else { return .unedited }
-        defer { try? FileManager.default.removeItem(at: scratch) }
-        guard (try? await writeResource(original, of: asset, to: scratch)) != nil,
-              let hash = try? Repo.sha256Hex(fileAt: scratch) else { return .unavailable }
-        return .edited(originalHash: hash)
+        guard let original = resources.first(where: { $0.type == .pairedVideo }) else { return nil }
+        return OriginalClips.Clips(
+            originalName: original.originalFilename,
+            renderNames: resources.filter { $0.type == .fullSizePairedVideo }.map(\.originalFilename))
+    }
+
+    /// SHA-256 of a Live Photo's original clip, read as a stream (no file is
+    /// written), downloading it from iCloud if need be. nil if it can't be
+    /// read. Cancelling the task (Pause) cancels the read.
+    func hashOriginalClip(localIdentifier: String, allowHidden: Bool) async -> String? {
+        guard let asset = try? fetchAsset(localIdentifier, allowHidden: allowHidden),
+              let original = PHAssetResource.assetResources(for: asset)
+                .first(where: { $0.type == .pairedVideo }) else { return nil }
+        let request = ClipHashRequest()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (done: CheckedContinuation<String?, Never>) in
+                request.start(original, done: done)
+            }
+        } onCancel: {
+            request.cancel()
+        }
     }
 
     private func fetchAsset(_ localIdentifier: String, allowHidden: Bool) throws -> PHAsset {
@@ -280,5 +291,49 @@ final class PhotoLibrary {
         let size = (try? FileManager.default.attributesOfItem(atPath: destination.path)[.size] as? Int64) ?? nil
         return Exported(uti: uti, filename: filename, byteSize: size ?? 0,
                         isHidden: asset.isHidden)
+    }
+}
+
+/// One streamed read of a clip, hashed as it arrives, that can be cancelled
+/// from any thread, even before it has started.
+private final class ClipHashRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var id: PHAssetResourceDataRequestID?
+    private var cancelled = false
+    private var sha = SHA256()
+
+    func start(_ resource: PHAssetResource, done: CheckedContinuation<String?, Never>) {
+        let options = PHAssetResourceRequestOptions()
+        options.isNetworkAccessAllowed = true   // the original may be in iCloud only
+        lock.lock()
+        let stopped = cancelled
+        lock.unlock()
+        guard !stopped else { return done.resume(returning: nil) }
+        let request = PHAssetResourceManager.default().requestData(
+            for: resource, options: options,
+            dataReceivedHandler: { [self] data in
+                lock.lock(); sha.update(data: data); lock.unlock()
+            },
+            completionHandler: { [self] error in
+                lock.lock()
+                let hash = sha.finalize().map { String(format: "%02x", $0) }.joined()
+                let failed = error != nil || cancelled
+                lock.unlock()
+                done.resume(returning: failed ? nil : hash)
+            })
+        // Not under the lock: PhotoKit may call back on this thread.
+        lock.lock()
+        id = request
+        let cancelNow = cancelled
+        lock.unlock()
+        if cancelNow { PHAssetResourceManager.default().cancelDataRequest(request) }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let id = self.id
+        lock.unlock()
+        if let id { PHAssetResourceManager.default().cancelDataRequest(id) }
     }
 }

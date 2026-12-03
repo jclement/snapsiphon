@@ -660,6 +660,8 @@ final class BackupEngine: ObservableObject {
             var liveIDs = Set<String>()
             /// What the scan saw was saved. If not, its results can't be used.
             var isSaved = false
+            /// Live Photos whose clips are in scope (see `OriginalClips`).
+            var liveEligible = Set<String>()
         }
 
         // Enumerate AND index off the main actor so the UI stays live and we can
@@ -752,6 +754,7 @@ final class BackupEngine: ObservableObject {
                 // later back-fills clips for already-uploaded stills.
                 guard info.isLivePhoto else { continue }
                 if includeLiveMotion {
+                    out.liveEligible.insert(id)
                     if recheckable.contains(clipID) {
                         idx.requeue(clipID, reason: "Eligible again")
                         out.added += 1
@@ -801,30 +804,35 @@ final class BackupEngine: ObservableObject {
         // physically purged.
         activityDetail = "Checking for deleted photos…"
         await reconcileDeletes(liveIDs: outcome.liveIDs)
-        if includeLiveMotion && canUsePlaintext {
-            activityDetail = "Checking edited Live Photos…"
-            await queueOriginalClips(includeHidden: includeHidden)
-        }
+        originalClipCandidates = outcome.liveEligible
         activityDetail = nil
         phase = .idle
     }
 
+    /// Live Photos whose clips were in scope at the last scan. Only their
+    /// clips are checked by `checkOriginalClips`.
+    private var originalClipCandidates = Set<String>()
+
     /// Edited Live Photos that 1.0.3 or earlier backed up with their edited
-    /// clip get their original clip backed up too (see `OriginalClips`).
-    private func queueOriginalClips(includeHidden: Bool) async {
-        guard let index else { return }
+    /// clip get their original clip backed up too (see `OriginalClips`). Part
+    /// of the run: Pause stops it, and it waits for the run's conditions.
+    private func checkOriginalClips() async {
+        guard let index, settings.includeLiveMotion, !originalClipCandidates.isEmpty else { return }
         let photos = self.photos
-        let scratch = work.plaintext
-        let queued = await Task.detached(priority: .utility) {
-            await OriginalClips.check(index) { id in
-                await photos.originalClipState(
-                    localIdentifier: id, allowHidden: includeHidden,
-                    scratch: scratch.appendingPathComponent("\(UUID().uuidString).clip"))
-            }
-        }.value
-        guard queued > 0 else { return }
+        let allowHidden = settings.includeHidden
+        let outcome = await OriginalClips.check(
+            index, eligible: originalClipCandidates,
+            shouldContinue: { await self.waitForFavorableConditions() && !Task.isCancelled },
+            clips: { photos.liveClips(localIdentifier: $0, allowHidden: allowHidden) },
+            hashOriginal: { await photos.hashOriginalClip(localIdentifier: $0, allowHidden: allowHidden) },
+            progress: { done, total in
+                self.activityDetail = total == 0 ? nil
+                    : "Checking edited Live Photos — \(Format.count(done)) of \(Format.count(total))"
+            })
+        activityDetail = nil
+        guard outcome.queued > 0 else { return }
         refreshCounts()
-        appendLog("\(Format.count(queued)) edited Live Photo\(queued == 1 ? " was" : "s were") backed up with \(queued == 1 ? "its" : "their") edited motion clip. The original clip\(queued == 1 ? " is" : "s are") queued now. The edited clip\(queued == 1 ? " stays" : "s stay") in storage.", .info)
+        appendLog("\(Format.count(outcome.queued)) edited Live Photo\(outcome.queued == 1 ? " was" : "s were") backed up with \(outcome.queued == 1 ? "its" : "their") edited motion clip. The original clip\(outcome.queued == 1 ? " is" : "s are") being backed up now. The edited clip\(outcome.queued == 1 ? " stays" : "s stay") in storage.", .info)
     }
 
     // MARK: Repository chain state
@@ -2130,6 +2138,10 @@ final class BackupEngine: ObservableObject {
             runAbortReason = "Storage endpoint unreachable — server offline, or this network can't reach it (Tailscale/VPN off?). Nothing was uploaded; backup will retry next run."
             return
         }
+
+        // Queues any original clips still to back up, so this run uploads them.
+        await checkOriginalClips()
+        if Task.isCancelled { return }
 
         // Continuous refill — one new file starts the moment any lane frees up.
         // The old design processed fixed batches of 200 with a barrier at the

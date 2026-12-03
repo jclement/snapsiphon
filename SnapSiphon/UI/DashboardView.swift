@@ -346,6 +346,11 @@ struct DashboardView: View {
                 infoPanel(icon: "pause.circle.fill", color: .orange, spinning: true,
                           title: "Waiting", subtitle: reason)
                 gaugeRow(now: now)
+            } else if isRunning, let detail = engine.activityDetail,
+                      !engine.uploadLanes.contains(where: { $0 != nil }) {
+                infoPanel(icon: "livephoto", color: .cyan, spinning: true,
+                          title: "Checking edited Live Photos", subtitle: detail)
+                gaugeRow(now: now)
             } else if isRunning || engine.uploadLanes.contains(where: { $0 != nil }) {
                 uploadStreams
                 gaugeRow(now: now)
