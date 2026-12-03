@@ -132,4 +132,16 @@ enum OriginalClips {
         progress(looks, planned)
         return outcome
     }
+
+    /// Called as a queued row is picked for upload. The settings can change
+    /// after the check queued a clip (while it waits on a slow read of another,
+    /// say), so a clip it queued whose photo is out of scope now is set aside
+    /// here instead of uploaded. Anything else goes ahead.
+    static func mayUpload(_ index: BackupIndex, _ localIdentifier: String,
+                          stillInScope: (_ baseIdentifier: String) -> Bool) -> Bool {
+        guard AssetRecord.isLiveMotion(localIdentifier), index.isQueuedByTheCheck(localIdentifier),
+              !stillInScope(AssetRecord.baseIdentifier(localIdentifier)) else { return true }
+        index.markSkipped(localIdentifier, reason: BackupEngine.skipReasonExcluded)
+        return false
+    }
 }

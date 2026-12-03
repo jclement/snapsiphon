@@ -402,6 +402,88 @@ final class OriginalClipsTests: XCTestCase {
         XCTAssertFalse(inScope(created: nil))
     }
 
+    // MARK: Review 15
+
+    /// Finding 1: a clip is queued while in scope, then the settings narrow
+    /// while the check waits on a slow read of a later clip. Picking it for
+    /// upload checks the scope again and sets it aside.
+    func testScopeNarrowedDuringTheCheckIsCaughtAtUpload() async throws {
+        storedClip("a", holding: "rendered", name: "FullSizeRender.mov")
+        storedClip("b", holding: "x", name: "odd.mov")
+        let index = self.index!
+        var excluded: Set<String> = []
+        var release: CheckedContinuation<Void, Never>?
+        let run = Task {
+            await OriginalClips.check(
+                index, eligible: ["a", "b"], shouldContinue: { true },
+                stillInScope: { !excluded.contains($0) },
+                clips: { OriginalClips.Clips(originalName: $0 == "a" ? "IMG_1.MOV" : "IMG_2.MOV") },
+                hashOriginal: { _ in
+                    await withCheckedContinuation { release = $0 }   // a slow iCloud read
+                    return nil
+                })
+        }
+        for _ in 0..<1_000 where release == nil { await Task.yield() }
+        XCTAssertNotNil(release, "the read of b never started")
+        XCTAssertEqual(state("a"), .pending, "a was queued while in scope")
+        excluded = ["a"]   // Favorites only turned on, say
+        release?.resume()
+        _ = await run.value
+        XCTAssertEqual(state("a"), .pending, "the check itself had already queued it")
+
+        XCTAssertFalse(OriginalClips.mayUpload(index, "a#live", stillInScope: { !excluded.contains($0) }))
+        XCTAssertEqual(state("a"), .skipped)
+        XCTAssertEqual(index.record(for: "a#live")?.lastError, BackupEngine.skipReasonExcluded)
+    }
+
+    /// Only clips this check queued are looked at again; any other upload,
+    /// and a migration clip still in scope, goes ahead.
+    func testUploadCheckLeavesOtherWorkAlone() async {
+        storedClip("a", holding: "rendered", name: "FullSizeRender.mov")
+        library = ["a": Photo(name: "IMG_1.MOV", original: "o")]
+        _ = await check()
+        XCTAssertTrue(OriginalClips.mayUpload(index, "a#live", stillInScope: { _ in true }))
+        XCTAssertEqual(state("a"), .pending)
+        index.upsert(AssetRecord(localIdentifier: "new#live", uuid: "", state: .pending, mediaType: .other,
+                                 filename: "", byteSize: 0, createdAt: nil, uploadedAt: nil, lastError: nil))
+        XCTAssertTrue(OriginalClips.mayUpload(index, "new#live", stillInScope: { _ in false }),
+                      "not queued by the check: the scan's parking covers it")
+        XCTAssertEqual(state("new"), .pending)
+    }
+
+    /// Finding 2: earlier builds of this version left clip_checks with only
+    /// the identifier, or (if an upgrade stopped halfway) without the attempt
+    /// time. Opening either must leave a complete, working table, and a
+    /// listed clip still counts as checked.
+    func testPartialClipCheckTablesAreCompleted() async throws {
+        for (name, table) in [
+            ("identifier only", "CREATE TABLE clip_checks (localIdentifier TEXT PRIMARY KEY);"),
+            ("checked only", "CREATE TABLE clip_checks (localIdentifier TEXT PRIMARY KEY, checked INTEGER NOT NULL DEFAULT 1);"),
+        ] {
+            let folder = dir.appendingPathComponent(UUID().uuidString)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var old: BackupIndex? = try BackupIndex(directory: folder)
+            old?.upsert(AssetRecord(localIdentifier: "done#live", uuid: "u", state: .uploaded, mediaType: .other,
+                                    filename: "IMG_1.MOV", byteSize: 1, createdAt: nil, uploadedAt: Date(),
+                                    lastError: nil, plaintextHash: "h"))
+            old?.upsert(AssetRecord(localIdentifier: "todo#live", uuid: "v", state: .uploaded, mediaType: .other,
+                                    filename: "IMG_2.MOV", byteSize: 1, createdAt: nil, uploadedAt: Date(),
+                                    lastError: nil, plaintextHash: "h2"))
+            old = nil
+            let raw = try SQLiteDatabase(path: folder.appendingPathComponent("index.sqlite").path)
+            raw.exec("DROP TABLE clip_checks;")
+            raw.exec(table)
+            raw.exec("INSERT INTO clip_checks(localIdentifier) VALUES('done#live');")
+            XCTAssertNil(raw.lastError, name)
+
+            let reopened = try BackupIndex(directory: folder)
+            XCTAssertEqual(reopened.uncheckedClips().map(\.localIdentifier), ["todo#live"], name)
+            reopened.noteClipAttempt("todo#live", at: Date())
+            XCTAssertEqual(reopened.uncheckedClips().map(\.localIdentifier), ["todo#live"], name)
+            XCTAssertNil(reopened.databaseError, name)
+        }
+    }
+
     // MARK: Storage
 
     /// The queued clip goes up under a new name, from its new content. The

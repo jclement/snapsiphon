@@ -856,10 +856,15 @@ final class BackupIndex {
                 localIdentifier TEXT PRIMARY KEY, checked INTEGER NOT NULL DEFAULT 1, attemptedAt REAL
             );
             """)
-        // Earlier builds of this version had only the identifier, for checked clips.
-        if db.scalarInt("SELECT COUNT(*) FROM pragma_table_info('clip_checks') WHERE name='checked';") == 0 {
-            try db.execThrowing("ALTER TABLE clip_checks ADD COLUMN checked INTEGER NOT NULL DEFAULT 1;")
-            try db.execThrowing("ALTER TABLE clip_checks ADD COLUMN attemptedAt REAL;")
+        // Earlier builds of this version had only the identifier, for checked
+        // clips. Each column is checked for and added on its own, in one
+        // transaction, so a table left halfway is completed too.
+        try db.transaction {
+            for (column, definition) in [("checked", "INTEGER NOT NULL DEFAULT 1"), ("attemptedAt", "REAL")]
+            where db.scalarInt("SELECT COUNT(*) FROM pragma_table_info('clip_checks') WHERE name=?;",
+                               [.text(column)]) == 0 {
+                try db.execThrowing("ALTER TABLE clip_checks ADD COLUMN \(column) \(definition);")
+            }
         }
         try db.execThrowing("""
             CREATE TEMP TRIGGER remove_clip_check AFTER DELETE ON main.assets BEGIN
@@ -897,6 +902,17 @@ final class BackupIndex {
                 INSERT INTO clip_checks(localIdentifier, checked, attemptedAt) VALUES(?, 0, ?)
                 ON CONFLICT(localIdentifier) DO UPDATE SET attemptedAt=excluded.attemptedAt;
                 """, [.text(localIdentifier), .date(date)])
+        }
+    }
+
+    /// Whether the check queued this clip and it hasn't been uploaded yet.
+    func isQueuedByTheCheck(_ localIdentifier: String) -> Bool {
+        queue.sync {
+            db.scalarInt("""
+                SELECT COUNT(*) FROM assets JOIN clip_checks AS c USING (localIdentifier)
+                WHERE assets.localIdentifier=? AND assets.state IN ('pending', 'failed')
+                  AND c.checked=0 AND c.attemptedAt IS NOT NULL;
+                """, [.text(localIdentifier)]) > 0
         }
     }
 

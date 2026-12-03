@@ -2156,8 +2156,12 @@ final class BackupEngine: ObservableObject {
         var inFlight = Set<String>()
         var attempted = Set<String>()   // one try per record per run; failures wait for the next run
 
+        let photos = self.photos
         await withTaskGroup(of: String.self) { group in
             var target = initialTarget
+            // The settings now, not at the start of the run: refreshed below
+            // every time a lane frees up.
+            var current = self.settings
 
             @discardableResult
             func spawnNext() -> Bool {
@@ -2168,6 +2172,11 @@ final class BackupEngine: ObservableObject {
                         && !($0.mediaType == .photo && !includePhotos)
                         && !($0.mediaType == .video && !includeVideos)
                         && !(AssetRecord.isLiveMotion($0.localIdentifier) && !includeLiveMotion)
+                        // A clip the original-clip check queued, under the
+                        // settings as they are now.
+                        && OriginalClips.mayUpload(index, $0.localIdentifier, stillInScope: {
+                            photos.liveClipInScope(localIdentifier: $0, settings: current)
+                        })
                 }) else { return false }
                 inFlight.insert(record.localIdentifier)
                 attempted.insert(record.localIdentifier)
@@ -2200,6 +2209,7 @@ final class BackupEngine: ObservableObject {
                 }
                 // Top up to the (possibly changed) worker target.
                 target = self.workerTarget
+                current = self.settings
                 while inFlight.count < target, spawnNext() {}
             }
         }
