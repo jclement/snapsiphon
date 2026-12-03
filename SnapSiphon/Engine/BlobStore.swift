@@ -45,6 +45,11 @@ struct BlobStore {
     /// Called with a file this upload read back or wrote, before another
     /// upload of the same content can start (see `BackupIndex.settleRepairs`).
     var onChecked: (_ localIdentifier: String, _ stored: Stored) -> Void = { _, _ in }
+    /// Saves, durably, the ciphertext hash of a file about to be sent under
+    /// an alternate name, and reads those back (see
+    /// `BackupIndex.rememberSentBlob`). If saving fails, nothing is sent.
+    var rememberSent: (_ key: String, _ plaintextHash: String, _ ciphertextHash: String) throws -> Void = { _, _, _ in }
+    var sentHashes: (_ key: String, _ plaintextHash: String) -> Set<String> = { _, _ in [] }
     let gate = BlobGate()
 
     /// Read once the upload holds the gate for its content. Another upload of
@@ -164,8 +169,11 @@ struct BlobStore {
             // big, don't download or encrypt anything on every try.
             try client.requireSinglePut(of: plaintextURL, after: unsettled)
             if remote != nil {
+                // Our own earlier copy, sent before an interruption, can be
+                // known by its hash.
                 if let blob = try await provenBlob(key: key, plainHash: plainHash,
-                                                   uploadedHash: nil, onRetry: onRetry) {
+                                                   knownHashes: sentHashes(key, plainHash),
+                                                   onRetry: onRetry) {
                     return adopted(blob)
                 }
                 // Only the flagged blob itself may be overwritten in place.
@@ -184,6 +192,9 @@ struct BlobStore {
             // The check that counts, on the size that's sent. It's outside the
             // `do` below, so it can't look like a refused upload.
             try client.requireSinglePut(of: encryptedURL, after: unsettled)
+            if !isPrimary {
+                try rememberSent(key, plainHash, sealed.ciphertextSHA256)
+            }
 
             onPhase?(.uploading)
             do {
@@ -251,7 +262,7 @@ struct BlobStore {
         if let unconfirmed { client.abandonUpload(unconfirmed.upload) }
         guard head != nil else { throw cause }
         if let blob = try await provenBlob(key: key, plainHash: plainHash,
-                                           uploadedHash: uploadedHash, onRetry: onRetry) {
+                                           knownHashes: [uploadedHash], onRetry: onRetry) {
             return blob
         }
         // Only a refusal says the address is taken. After any other failure,
@@ -269,9 +280,9 @@ struct BlobStore {
     /// the ciphertext just sent, or it decrypts to the same plaintext. Returns
     /// nil when neither can be shown. Network and disk errors throw, so they
     /// can never be mistaken for a corrupt blob.
-    private func provenBlob(key: String, plainHash: String, uploadedHash: String?,
+    private func provenBlob(key: String, plainHash: String, knownHashes: Set<String>,
                             onRetry: ((Int, Swift.Error) -> Void)?) async throws -> ProvenBlob? {
-        if uploadedHash == nil && identity == nil { return nil }
+        if knownHashes.isEmpty && identity == nil { return nil }
         let token = UUID().uuidString
         let blobURL = work.encrypted.appendingPathComponent("\(token).check.age")
         let plainURL = work.plaintext.appendingPathComponent("\(token).check.orig")
@@ -285,7 +296,7 @@ struct BlobStore {
         let size = try FileManager.default
             .attributesOfItem(atPath: blobURL.path)[.size] as? Int64
         let blob = ProvenBlob(ciphertextHash: try Repo.sha256Hex(fileAt: blobURL), size: size ?? 0)
-        if blob.ciphertextHash == uploadedHash { return blob }
+        if knownHashes.contains(blob.ciphertextHash) { return blob }
 
         guard let identity else { return nil }
         do {

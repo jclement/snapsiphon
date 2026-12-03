@@ -88,6 +88,12 @@ final class BackupIndex {
         try createStoredCopies()
         try createRepairs()
         try createClipChecks()
+        db.exec("""
+            CREATE TABLE IF NOT EXISTS sent_blobs (
+                key TEXT NOT NULL, plaintextHash TEXT NOT NULL, ciphertextHash TEXT NOT NULL,
+                PRIMARY KEY (key, ciphertextHash)
+            );
+            """)
         // Crash recovery: mid-flight rows go back to pending (blobs from a PUT
         // that finished without being recorded are ignorable orphans).
         db.exec("UPDATE assets SET state='pending' WHERE state='uploading';")
@@ -136,7 +142,7 @@ final class BackupIndex {
     }
 
     /// Tables that must never leave this phone.
-    private static let unpublishedTables = ["chain_attempts", "multipart_uploads", "stored_copies", "repairs", "clip_checks"]
+    private static let unpublishedTables = ["chain_attempts", "multipart_uploads", "stored_copies", "repairs", "clip_checks", "sent_blobs"]
 
     enum ChainError: Error, LocalizedError {
         case positionChanged
@@ -318,6 +324,7 @@ final class BackupIndex {
                     try db.execThrowing("DELETE FROM stored_copies;")
                     try db.execThrowing("DELETE FROM repairs;")
                     try db.execThrowing("DELETE FROM clip_checks;")
+                    try db.execThrowing("DELETE FROM sent_blobs;")
                     try db.execThrowing("INSERT INTO assets (\(columns)) SELECT \(columns) FROM temp.replayed_assets;")
                     try db.execThrowing("INSERT INTO meta (key, value) SELECT key, value FROM temp.replayed_meta;")
                     try writeChainPosition(replay.position)
@@ -496,6 +503,9 @@ final class BackupIndex {
                 if contentChecked {
                     try db.execThrowing("DELETE FROM repairs WHERE localIdentifier=?;",
                                         [.text(record.localIdentifier)])
+                    if let hash = record.plaintextHash {
+                        try db.execThrowing("DELETE FROM sent_blobs WHERE plaintextHash=?;", [.text(hash)])
+                    }
                 }
                 // From 1.0.4 a clip upload is always the original clip.
                 if AssetRecord.isLiveMotion(record.localIdentifier) {
@@ -777,6 +787,29 @@ final class BackupIndex {
                     try db.execThrowing("DELETE FROM repairs WHERE localIdentifier=?;", [.text(id)])
                 }
             }
+        }
+    }
+
+    /// Saved, durably, before a file is sent under another name because the
+    /// usual one holds a bad file that can't be replaced. If the app is killed
+    /// before the upload is recorded, the next try finds that copy and, by
+    /// this hash, knows it's its own, even on a phone without its private key.
+    /// Otherwise each try would need another name, and they run out. Dropped
+    /// once an upload of the same content is recorded.
+    func rememberSentBlob(key: String, plaintextHash: String, ciphertextHash: String) throws {
+        try queue.sync {
+            try db.durably {
+                try db.execThrowing("""
+                    INSERT OR IGNORE INTO sent_blobs(key, plaintextHash, ciphertextHash) VALUES(?,?,?);
+                    """, [.text(key), .text(plaintextHash), .text(ciphertextHash)])
+            }
+        }
+    }
+
+    func sentBlobHashes(key: String, plaintextHash: String) -> Set<String> {
+        queue.sync {
+            Set((try? db.query("SELECT ciphertextHash FROM sent_blobs WHERE key=? AND plaintextHash=?;",
+                               [.text(key), .text(plaintextHash)]) { $0.text(0) }) ?? [])
         }
     }
 
@@ -1077,6 +1110,7 @@ final class BackupIndex {
                 try db.execThrowing("DELETE FROM stored_copies;")
                 try db.execThrowing("DELETE FROM repairs;")
                 try db.execThrowing("DELETE FROM clip_checks;")
+                try db.execThrowing("DELETE FROM sent_blobs;")
                 return uploads
             }
         }
@@ -1382,6 +1416,7 @@ final class BackupIndex {
                 try db.execThrowing("DELETE FROM stored_copies;")
                 try db.execThrowing("DELETE FROM repairs;")
                 try db.execThrowing("DELETE FROM clip_checks;")
+                try db.execThrowing("DELETE FROM sent_blobs;")
             }
             db.clearErrorAfterSuccessfulReset()
             outbox.removeAll()

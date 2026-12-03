@@ -51,7 +51,9 @@ final class RepairFlagTests: XCTestCase {
                          saltHex: salt, shardedLayout: true,
                          knownName: { index.blobName(forPlaintextHash: $0) },
                          current: { index.blobState($0) },
-                         onChecked: { index.settleRepairs(sharing: $1, excluding: $0) })
+                         onChecked: { index.settleRepairs(sharing: $1, excluding: $0) },
+                         rememberSent: { try index.rememberSentBlob(key: $0, plaintextHash: $1, ciphertextHash: $2) },
+                         sentHashes: { index.sentBlobHashes(key: $0, plaintextHash: $1) })
     }
 
     /// A stored photo with a damaged file, which Verify has queued.
@@ -262,5 +264,23 @@ final class RepairFlagTests: XCTestCase {
         XCTAssertEqual(back.uuid, alternate(1), "back from deletion")
         XCTAssertTrue(index.unjournaledRecords().contains { $0.localIdentifier == "b" && $0.uuid == alternate(1) },
                       "the move reaches the next journal")
+    }
+
+    /// Review 13 finding 2. A phone with only public keys, on storage that
+    /// won't overwrite, repairs one photo, and is killed after each upload
+    /// before recording it. Every restart must recognise its own earlier
+    /// copy instead of using up another name.
+    func testRepeatedlyInterruptedRepairKeepsItsFirstCopy() async throws {
+        FakeBucket.with { $0.objects[self.path(self.primary)] = self.damaged }
+        flagged("a")
+        for attempt in 1...10 {
+            index = try BackupIndex(directory: dir.appendingPathComponent("index"))   // a restart
+            let start = try XCTUnwrap(index.record(for: "a"))
+            let stored = try await blobStore(withIdentity: false)
+                .store(plaintextURL: photo, record: start, forceUpload: true)
+            XCTAssertEqual(stored.uuid, alternate(1), "attempt \(attempt)")
+            // Killed before recordUpload.
+        }
+        XCTAssertEqual(FakeBucket.with { $0.accepted }, [path(alternate(1))], "one copy only")
     }
 }

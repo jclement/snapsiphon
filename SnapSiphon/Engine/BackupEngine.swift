@@ -1910,7 +1910,12 @@ final class BackupEngine: ObservableObject {
                               work: work, saltHex: salt, shardedLayout: repoSharded,
                               knownName: { [index] in index?.blobName(forPlaintextHash: $0) },
                               current: { [index] in index?.blobState($0) },
-                              onChecked: { [index] in index?.settleRepairs(sharing: $1, excluding: $0) })
+                              onChecked: { [index] in index?.settleRepairs(sharing: $1, excluding: $0) },
+                              rememberSent: { [index] key, plain, cipher in
+                                  guard let index else { throw CocoaError(.fileWriteUnknown) }
+                                  try index.rememberSentBlob(key: key, plaintextHash: plain, ciphertextHash: cipher)
+                              },
+                              sentHashes: { [index] in index?.sentBlobHashes(key: $0, plaintextHash: $1) ?? [] })
         let processor = AssetProcessor(photos: photos, client: client, work: work,
                                        blobs: blobs, allowHidden: settings.includeHidden)
 
