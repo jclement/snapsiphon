@@ -525,8 +525,10 @@ final class BackupIndex {
                 }
                 // From 1.0.4 a clip upload is always the original clip.
                 if AssetRecord.isLiveMotion(record.localIdentifier) {
-                    try db.execThrowing("INSERT OR IGNORE INTO clip_checks(localIdentifier) VALUES(?);",
-                                        [.text(record.localIdentifier)])
+                    try db.execThrowing("""
+                        INSERT INTO clip_checks(localIdentifier, checked) VALUES(?, 1)
+                        ON CONFLICT(localIdentifier) DO UPDATE SET checked=1;
+                        """, [.text(record.localIdentifier)])
                 }
             }
         }
@@ -841,12 +843,24 @@ final class BackupIndex {
     // MARK: Original Live Photo clips
 
     // Up to 1.0.3, an edited Live Photo's clip was backed up as edited, not
-    // as the original (see `OriginalClips`). `clip_checks` lists the clip
-    // rows known to hold the original: every clip uploaded since, and every
-    // older one that has been checked. It never goes into a checkpoint.
+    // as the original (see `OriginalClips`). `clip_checks` marks the clip
+    // rows known to hold the original (`checked`): every clip uploaded since,
+    // and every older one that has been checked. For the others it keeps when
+    // the check last looked at them, so each run starts with those it hasn't
+    // tried for longest, and ones that keep failing can't take every turn. It
+    // never goes into a checkpoint.
 
     private func createClipChecks() throws {
-        try db.execThrowing("CREATE TABLE IF NOT EXISTS clip_checks (localIdentifier TEXT PRIMARY KEY);")
+        try db.execThrowing("""
+            CREATE TABLE IF NOT EXISTS clip_checks (
+                localIdentifier TEXT PRIMARY KEY, checked INTEGER NOT NULL DEFAULT 1, attemptedAt REAL
+            );
+            """)
+        // Earlier builds of this version had only the identifier, for checked clips.
+        if db.scalarInt("SELECT COUNT(*) FROM pragma_table_info('clip_checks') WHERE name='checked';") == 0 {
+            try db.execThrowing("ALTER TABLE clip_checks ADD COLUMN checked INTEGER NOT NULL DEFAULT 1;")
+            try db.execThrowing("ALTER TABLE clip_checks ADD COLUMN attemptedAt REAL;")
+        }
         try db.execThrowing("""
             CREATE TEMP TRIGGER remove_clip_check AFTER DELETE ON main.assets BEGIN
                 DELETE FROM clip_checks WHERE localIdentifier=OLD.localIdentifier;
@@ -854,19 +868,45 @@ final class BackupIndex {
             """)
     }
 
-    /// Stored clips not yet known to hold the original.
+    /// Stored clips not yet known to hold the original: never tried first,
+    /// then the one tried longest ago.
     func uncheckedClips() -> [AssetRecord] {
         queue.sync {
             (try? db.query("""
-                SELECT * FROM assets WHERE state='uploaded' AND localIdentifier LIKE '%' || ?
-                  AND localIdentifier NOT IN (SELECT localIdentifier FROM clip_checks);
+                SELECT assets.* FROM assets LEFT JOIN clip_checks AS c USING (localIdentifier)
+                WHERE assets.state='uploaded' AND assets.localIdentifier LIKE '%' || ?
+                  AND COALESCE(c.checked, 0)=0
+                ORDER BY c.attemptedAt IS NOT NULL, c.attemptedAt, assets.rowid;
                 """, [.text(AssetRecord.liveMotionSuffix)], Self.mapRow)) ?? []
         }
     }
 
     func markClipChecked(_ localIdentifier: String) {
         queue.sync {
-            db.exec("INSERT OR IGNORE INTO clip_checks(localIdentifier) VALUES(?);", [.text(localIdentifier)])
+            db.exec("""
+                INSERT INTO clip_checks(localIdentifier, checked) VALUES(?, 1)
+                ON CONFLICT(localIdentifier) DO UPDATE SET checked=1;
+                """, [.text(localIdentifier)])
+        }
+    }
+
+    /// The check looked at this clip now, whatever it decided.
+    func noteClipAttempt(_ localIdentifier: String, at date: Date) {
+        queue.sync {
+            db.exec("""
+                INSERT INTO clip_checks(localIdentifier, checked, attemptedAt) VALUES(?, 0, ?)
+                ON CONFLICT(localIdentifier) DO UPDATE SET attemptedAt=excluded.attemptedAt;
+                """, [.text(localIdentifier), .date(date)])
+        }
+    }
+
+    /// Clips the check queued that haven't been uploaded yet.
+    func clipsQueuedByTheCheck() -> [String] {
+        queue.sync {
+            (try? db.query("""
+                SELECT assets.localIdentifier FROM assets JOIN clip_checks AS c USING (localIdentifier)
+                WHERE assets.state IN ('pending', 'failed') AND c.checked=0 AND c.attemptedAt IS NOT NULL;
+                """, []) { $0.text(0) }) ?? []
         }
     }
 

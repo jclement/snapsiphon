@@ -136,3 +136,23 @@ extension S3Config {
         }
     }
 }
+
+extension BackupSettings {
+    /// Whether an item is in scope: its type is on, and it passes the
+    /// favorites, Hidden and cutoff filters. The cutoff is `>=`, matching
+    /// `PhotoLibrary.libraryCounts`.
+    func includes(isPhoto: Bool, isVideo: Bool, isFavorite: Bool, isHidden: Bool, created: Date?) -> Bool {
+        let typeOK = (isPhoto && includePhotos) || (isVideo && includeVideos)
+        return typeOK
+            && (!favoritesOnly || isFavorite)
+            && (includeHidden || !isHidden)
+            && (backupCutoff == nil || created.map { $0 >= backupCutoff! } ?? false)
+    }
+
+    /// Whether a Live Photo's motion clip is in scope: clips are on, and its
+    /// photo is in scope.
+    func includesLiveClip(isPhoto: Bool, isFavorite: Bool, isHidden: Bool, created: Date?) -> Bool {
+        includeLiveMotion && includes(isPhoto: isPhoto, isVideo: false, isFavorite: isFavorite,
+                                      isHidden: isHidden, created: created)
+    }
+}

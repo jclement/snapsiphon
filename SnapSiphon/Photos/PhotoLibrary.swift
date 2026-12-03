@@ -245,6 +245,17 @@ final class PhotoLibrary {
             renderNames: resources.filter { $0.type == .fullSizePairedVideo }.map(\.originalFilename))
     }
 
+    /// Whether a Live Photo's clip is in scope under `settings` now. Not
+    /// found counts as out of scope; a scan sorts that out.
+    func liveClipInScope(localIdentifier: String, settings: BackupSettings) -> Bool {
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = true
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: options)
+            .firstObject else { return false }
+        return settings.includesLiveClip(isPhoto: asset.mediaType == .image, isFavorite: asset.isFavorite,
+                                         isHidden: asset.isHidden, created: asset.creationDate)
+    }
+
     /// SHA-256 of a Live Photo's original clip, read as a stream (no file is
     /// written), downloading it from iCloud if need be. nil if it can't be
     /// read. Cancelling the task (Pause) cancels the read.

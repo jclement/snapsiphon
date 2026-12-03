@@ -19,6 +19,11 @@ final class OriginalClipsTests: XCTestCase {
     private var eligible: Set<String>?
     private var looked: [String] = []
     private var hashed: [String] = []
+    /// Out of scope under the settings as they are now (after the scan).
+    private var outOfScope: Set<String> = []
+    /// Each call is one second later.
+    private var clock = Date(timeIntervalSince1970: 1_800_000_000)
+    private var progress: [String] = []
 
     override func setUpWithError() throws {
         dir = FileManager.default.temporaryDirectory
@@ -54,6 +59,8 @@ final class OriginalClipsTests: XCTestCase {
         await OriginalClips.check(
             index, eligible: eligible ?? Set(library.keys), maxLooks: maxLooks, maxHashes: maxHashes,
             shouldContinue: go,
+            stillInScope: { !self.outOfScope.contains($0) },
+            now: { self.clock = self.clock.addingTimeInterval(1); return self.clock },
             clips: { id in
                 self.looked.append(id)
                 guard let photo = self.library[id] else { return nil }
@@ -62,7 +69,8 @@ final class OriginalClipsTests: XCTestCase {
             hashOriginal: { id in
                 self.hashed.append(id)
                 return self.library[id]?.original.map(self.hash)
-            })
+            },
+            progress: { self.progress.append("\($0)/\($1)") })
     }
 
     /// What the upload of a queued clip records: the original, under its
@@ -84,7 +92,9 @@ final class OriginalClipsTests: XCTestCase {
 
     // MARK: Deciding
 
-    func testNamesDecideWithoutReading() async {
+    /// Only a stored rendered name decides without reading: it can't be the
+    /// original. Anything else is read and compared.
+    func testOnlyARenderedNameSkipsTheHash() async {
         storedClip("plain", holding: "original of plain", name: "IMG_1.MOV")
         storedClip("edited", holding: "rendered", name: "FullSizeRender.mov")
         library = [
@@ -96,7 +106,7 @@ final class OriginalClipsTests: XCTestCase {
         XCTAssertEqual(state("plain"), .uploaded)
         XCTAssertEqual(state("edited"), .pending)
         XCTAssertEqual(index.record(for: "edited#live")?.lastError, OriginalClips.queueReason)
-        XCTAssertEqual(hashed, [], "names were enough")
+        XCTAssertEqual(hashed, ["plain"], "a matching name proves nothing")
         XCTAssertTrue(index.hasStoredCopy("edited#live"),
                       "checkpoints keep listing the edited clip until the original is stored")
     }
@@ -250,7 +260,7 @@ final class OriginalClipsTests: XCTestCase {
         let run = Task {
             await OriginalClips.check(
                 index, eligible: ["slow", "next"],
-                shouldContinue: { !Task.isCancelled },
+                shouldContinue: { !Task.isCancelled }, stillInScope: { _ in true },
                 clips: { OriginalClips.Clips(originalName: $0 == "slow" ? "IMG_15.MOV" : "IMG_16.MOV") },
                 hashOriginal: { _ in
                     started.fulfill()
@@ -272,11 +282,124 @@ final class OriginalClipsTests: XCTestCase {
         library = ["a": Photo(name: "IMG_1.MOV"), "b": Photo(name: "IMG_2.MOV")]
         var seen: [String] = []
         _ = await OriginalClips.check(
-            index, eligible: ["a", "b"], shouldContinue: { true },
+            index, eligible: ["a", "b"], shouldContinue: { true }, stillInScope: { _ in true },
             clips: { id in self.library[id].map { OriginalClips.Clips(originalName: $0.name) } },
             hashOriginal: { _ in nil },
             progress: { seen.append("\($0)/\($1)") })
         XCTAssertEqual(seen, ["0/2", "1/2", "2/2"])
+    }
+
+    // MARK: Review 14
+
+    /// Finding 3: the edited clip had the original's name, then the edit was
+    /// reverted. The names match and Photos shows no edit, but the stored
+    /// bytes aren't the original's.
+    func testSameNameAfterARevertIsReadAndQueued() async {
+        storedClip("same", holding: "edited bytes", name: "IMG_4.MOV")
+        library = ["same": Photo(name: "IMG_4.MOV", renders: [], original: "original bytes")]
+        let outcome = await check()
+        XCTAssertEqual(outcome.queued, 1)
+        XCTAssertEqual(hashed, ["same"])
+        XCTAssertEqual(state("same"), .pending)
+    }
+
+    /// Finding 1: originals that can't be read mustn't take every read, run
+    /// after run, from a clip that can be. Also across a restart.
+    func testUnreadableOriginalsDontStarveTheRest() async throws {
+        for i in 0..<5 {
+            storedClip("bad\(i)", holding: "x\(i)", name: "odd.mov")
+            library["bad\(i)"] = Photo(name: "IMG_\(i).MOV", original: nil)
+        }
+        storedClip("good", holding: "original of good", name: "odd.mov")
+        library["good"] = Photo(name: "IMG_9.MOV", original: "original of good")
+        let first = await check(maxHashes: 5)
+        XCTAssertEqual(first.checked, 0)
+        index = try BackupIndex(directory: dir)   // a restart
+        let second = await check(maxHashes: 5)
+        XCTAssertEqual(second.checked, 1, "the clip not tried yet goes first")
+        XCTAssertEqual(state("good"), .uploaded)
+        XCTAssertEqual(index.uncheckedClips().count, 5)
+    }
+
+    func testPhotosNotFoundDontStarveTheRest() async {
+        for i in 0..<3 { storedClip("gone\(i)", holding: "x\(i)", name: "odd.mov") }
+        storedClip("here", holding: "original", name: "odd.mov")
+        library = ["here": Photo(name: "IMG_1.MOV", original: "original")]
+        eligible = ["gone0", "gone1", "gone2", "here"]
+        _ = await check(maxLooks: 3)
+        let second = await check(maxLooks: 3)
+        XCTAssertEqual(second.checked, 1)
+        XCTAssertEqual(looked.prefix(4), ["gone0", "gone1", "gone2", "here"])
+    }
+
+    /// Progress counts what this run will do, and what's left is reported.
+    func testProgressCountsThisRunAndWhatsLeft() async {
+        for i in 0..<4 {
+            storedClip("p\(i)", holding: "o\(i)", name: "odd.mov")
+            library["p\(i)"] = Photo(name: "IMG_\(i).MOV", original: "o\(i)")
+        }
+        let outcome = await check(maxLooks: 2)
+        XCTAssertEqual(progress, ["0/2", "1/2", "2/2"])
+        XCTAssertEqual(outcome, OriginalClips.Outcome(queued: 0, checked: 2, left: 2))
+    }
+
+    /// Finding 2: settings narrowed after the scan (then Resume, with no new
+    /// scan). The clip is checked against them again before anything is read
+    /// or queued.
+    func testScopeIsCheckedAgainBeforeQueueing() async {
+        storedClip("edited", holding: "rendered", name: "FullSizeRender.mov")
+        storedClip("other", holding: "x", name: "odd.mov")
+        library = ["edited": Photo(name: "IMG_1.MOV", original: "o"), "other": Photo(name: "IMG_2.MOV", original: "y")]
+        outOfScope = ["edited", "other"]
+        let outcome = await check()
+        XCTAssertEqual(outcome.queued, 0)
+        XCTAssertEqual(hashed, [])
+        XCTAssertEqual(state("edited"), .uploaded)
+    }
+
+    /// A clip this check queued, whose photo has since left the scope, is
+    /// set aside instead of uploaded, and a scan brings it back once it's in
+    /// scope again.
+    func testQueuedClipOutOfScopeIsParked() async {
+        storedClip("edited", holding: "rendered", name: "FullSizeRender.mov")
+        library = ["edited": Photo(name: "IMG_1.MOV", original: "o")]
+        _ = await check()
+        XCTAssertEqual(state("edited"), .pending)
+        outOfScope = ["edited"]
+        eligible = []   // even with nothing left to check
+        _ = await check()
+        XCTAssertEqual(state("edited"), .skipped)
+        XCTAssertEqual(index.record(for: "edited#live")?.lastError, BackupEngine.skipReasonExcluded)
+        XCTAssertTrue(index.skippedIdentifiers(reasons: BackupEngine.recheckableSkipReasons).contains("edited#live"))
+    }
+
+    func testClipScopeFollowsEverySetting() {
+        let day = Date(timeIntervalSince1970: 1_800_000_000)
+        var settings = BackupSettings()
+        settings.backupLivePhotoMovies = true
+        func inScope(photo: Bool = true, favorite: Bool = false, hidden: Bool = false,
+                     created: Date? = day) -> Bool {
+            settings.includesLiveClip(isPhoto: photo, isFavorite: favorite, isHidden: hidden, created: created)
+        }
+        XCTAssertTrue(inScope())
+        settings.backupLivePhotoMovies = false
+        XCTAssertFalse(inScope(), "clips off")
+        settings.backupLivePhotoMovies = true
+        settings.includePhotos = false
+        XCTAssertFalse(inScope(), "photos off")
+        settings.includePhotos = true
+        XCTAssertFalse(inScope(photo: false), "a Live Photo is a photo")
+        settings.favoritesOnly = true
+        XCTAssertFalse(inScope())
+        XCTAssertTrue(inScope(favorite: true))
+        settings.favoritesOnly = false
+        XCTAssertFalse(inScope(hidden: true), "Hidden off")
+        settings.backupHiddenPhotos = true
+        XCTAssertTrue(inScope(hidden: true))
+        settings.backupCutoff = day.addingTimeInterval(1)
+        XCTAssertFalse(inScope(), "before the cutoff")
+        XCTAssertTrue(inScope(created: day.addingTimeInterval(1)), "on the cutoff, as the scan counts it")
+        XCTAssertFalse(inScope(created: nil))
     }
 
     // MARK: Storage

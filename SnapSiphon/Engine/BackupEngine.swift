@@ -625,15 +625,12 @@ final class BackupEngine: ObservableObject {
         }
         phase = .scanning
 
-        let includePhotos = settings.includePhotos
-        let includeVideos = settings.includeVideos
         let includeLiveMotion = settings.includeLiveMotion
         let includeHidden = settings.includeHidden
-        let favoritesOnly = settings.favoritesOnly
-        // The cutoff bounds what gets QUEUED, never what gets seen: an asset
-        // older than it is out of scope by user choice, but it still exists —
-        // it must keep its row alive and its Hidden flag current.
-        let cutoff = settings.backupCutoff
+        // The settings bound what gets QUEUED, never what gets seen: an asset
+        // older than the cutoff, say, is out of scope by user choice, but it
+        // still exists — it must keep its row alive and its Hidden flag current.
+        let scope = settings
         let photos = self.photos
         appendLog("Scanning library…", .info)
 
@@ -726,12 +723,12 @@ final class BackupEngine: ObservableObject {
                 // Eligibility under the CURRENT settings. The cutoff test is
                 // `>=`, matching `PhotoLibrary.libraryCounts` exactly — the
                 // dashboard must never count something this loop won't queue.
-                let typeOK = (info.mediaType == .photo && includePhotos)
-                          || (info.mediaType == .video && includeVideos)
-                let inScope = typeOK
-                    && (!favoritesOnly || info.isFavorite)
-                    && (includeHidden || !info.isHidden)
-                    && (cutoff == nil || info.creationDate.map { $0 >= cutoff! } ?? false)
+                // The same rule decides whether a Live Photo clip is still in
+                // scope when a run resumes without a scan (`OriginalClips`).
+                let inScope = scope.includes(isPhoto: info.mediaType == .photo,
+                                             isVideo: info.mediaType == .video,
+                                             isFavorite: info.isFavorite, isHidden: info.isHidden,
+                                             created: info.creationDate)
                 guard inScope else {
                     // Queued earlier under wider settings (videos since turned
                     // off, favorites-only turned on, the cutoff moved later,
@@ -817,12 +814,14 @@ final class BackupEngine: ObservableObject {
     /// clip get their original clip backed up too (see `OriginalClips`). Part
     /// of the run: Pause stops it, and it waits for the run's conditions.
     private func checkOriginalClips() async {
-        guard let index, settings.includeLiveMotion, !originalClipCandidates.isEmpty else { return }
+        guard let index else { return }
         let photos = self.photos
         let allowHidden = settings.includeHidden
         let outcome = await OriginalClips.check(
-            index, eligible: originalClipCandidates,
+            index, eligible: settings.includeLiveMotion ? originalClipCandidates : [],
             shouldContinue: { await self.waitForFavorableConditions() && !Task.isCancelled },
+            // The settings as they are at each clip, not at the last scan.
+            stillInScope: { photos.liveClipInScope(localIdentifier: $0, settings: self.settings) },
             clips: { photos.liveClips(localIdentifier: $0, allowHidden: allowHidden) },
             hashOriginal: { await photos.hashOriginalClip(localIdentifier: $0, allowHidden: allowHidden) },
             progress: { done, total in
@@ -830,8 +829,15 @@ final class BackupEngine: ObservableObject {
                     : "Checking edited Live Photos — \(Format.count(done)) of \(Format.count(total))"
             })
         activityDetail = nil
-        guard outcome.queued > 0 else { return }
+        if outcome.parked > 0 {
+            appendLog("\(Format.count(outcome.parked)) original Live Photo clip\(outcome.parked == 1 ? " falls" : "s fall") outside the current backup settings — set aside, not uploaded.", .info)
+        }
+        if outcome.left > 0 {
+            appendLog("\(Format.count(outcome.left)) Live Photo clip\(outcome.left == 1 ? " is" : "s are") still to be checked for an original. Later backups carry on.", .info)
+        }
+        guard outcome.queued > 0 || outcome.parked > 0 else { return }
         refreshCounts()
+        guard outcome.queued > 0 else { return }
         appendLog("\(Format.count(outcome.queued)) edited Live Photo\(outcome.queued == 1 ? " was" : "s were") backed up with \(outcome.queued == 1 ? "its" : "their") edited motion clip. The original clip\(outcome.queued == 1 ? " is" : "s are") being backed up now. The edited clip\(outcome.queued == 1 ? " stays" : "s stay") in storage.", .info)
     }
 
