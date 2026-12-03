@@ -87,6 +87,7 @@ final class BackupIndex {
         }
         try createStoredCopies()
         try createRepairs()
+        try createClipChecks()
         // Crash recovery: mid-flight rows go back to pending (blobs from a PUT
         // that finished without being recorded are ignorable orphans).
         db.exec("UPDATE assets SET state='pending' WHERE state='uploading';")
@@ -135,7 +136,7 @@ final class BackupIndex {
     }
 
     /// Tables that must never leave this phone.
-    private static let unpublishedTables = ["chain_attempts", "multipart_uploads", "stored_copies", "repairs"]
+    private static let unpublishedTables = ["chain_attempts", "multipart_uploads", "stored_copies", "repairs", "clip_checks"]
 
     enum ChainError: Error, LocalizedError {
         case positionChanged
@@ -316,6 +317,7 @@ final class BackupIndex {
                     try db.execThrowing("DELETE FROM meta;")
                     try db.execThrowing("DELETE FROM stored_copies;")
                     try db.execThrowing("DELETE FROM repairs;")
+                    try db.execThrowing("DELETE FROM clip_checks;")
                     try db.execThrowing("INSERT INTO assets (\(columns)) SELECT \(columns) FROM temp.replayed_assets;")
                     try db.execThrowing("INSERT INTO meta (key, value) SELECT key, value FROM temp.replayed_meta;")
                     try writeChainPosition(replay.position)
@@ -493,6 +495,11 @@ final class BackupIndex {
                 try setColumn("localSeen", to: 1, for: [record.localIdentifier])
                 if contentChecked {
                     try db.execThrowing("DELETE FROM repairs WHERE localIdentifier=?;",
+                                        [.text(record.localIdentifier)])
+                }
+                // From 1.0.4 a clip upload is always the original clip.
+                if AssetRecord.isLiveMotion(record.localIdentifier) {
+                    try db.execThrowing("INSERT OR IGNORE INTO clip_checks(localIdentifier) VALUES(?);",
                                         [.text(record.localIdentifier)])
                 }
             }
@@ -772,6 +779,38 @@ final class BackupIndex {
                                  needsRepair: needsRepair(localIdentifier))
     }
 
+    // MARK: Original Live Photo clips
+
+    // Up to 1.0.3, an edited Live Photo's clip was backed up as edited, not
+    // as the original (see `OriginalClips`). `clip_checks` lists the clip
+    // rows known to hold the original: every clip uploaded since, and every
+    // older one that has been checked. It never goes into a checkpoint.
+
+    private func createClipChecks() throws {
+        try db.execThrowing("CREATE TABLE IF NOT EXISTS clip_checks (localIdentifier TEXT PRIMARY KEY);")
+        try db.execThrowing("""
+            CREATE TEMP TRIGGER remove_clip_check AFTER DELETE ON main.assets BEGIN
+                DELETE FROM clip_checks WHERE localIdentifier=OLD.localIdentifier;
+            END;
+            """)
+    }
+
+    /// Stored clips not yet known to hold the original.
+    func uncheckedClips() -> [AssetRecord] {
+        queue.sync {
+            (try? db.query("""
+                SELECT * FROM assets WHERE state='uploaded' AND localIdentifier LIKE '%' || ?
+                  AND localIdentifier NOT IN (SELECT localIdentifier FROM clip_checks);
+                """, [.text(AssetRecord.liveMotionSuffix)], Self.mapRow)) ?? []
+        }
+    }
+
+    func markClipChecked(_ localIdentifier: String) {
+        queue.sync {
+            db.exec("INSERT OR IGNORE INTO clip_checks(localIdentifier) VALUES(?);", [.text(localIdentifier)])
+        }
+    }
+
     // MARK: Journal bookkeeping
 
     /// Rows whose latest change hasn't been committed to a bucket journal
@@ -1027,6 +1066,7 @@ final class BackupIndex {
                 try db.execThrowing("UPDATE assets SET journaled=0;")
                 try db.execThrowing("DELETE FROM stored_copies;")
                 try db.execThrowing("DELETE FROM repairs;")
+                try db.execThrowing("DELETE FROM clip_checks;")
                 return uploads
             }
         }
@@ -1331,6 +1371,7 @@ final class BackupIndex {
                 try db.execThrowing("DELETE FROM meta;")
                 try db.execThrowing("DELETE FROM stored_copies;")
                 try db.execThrowing("DELETE FROM repairs;")
+                try db.execThrowing("DELETE FROM clip_checks;")
             }
             db.clearErrorAfterSuccessfulReset()
             outbox.removeAll()

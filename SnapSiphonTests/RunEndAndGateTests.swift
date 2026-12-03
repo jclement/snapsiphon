@@ -45,6 +45,7 @@ final class RunEndAndGateTests: XCTestCase {
         }
         XCTAssertTrue(message.contains("3 changes aren't recorded"), message)
         XCTAssertTrue(message.contains("next backup records them"), message)
+        XCTAssertTrue(message.hasSuffix("You don't need to do anything else."), message)
     }
 
     /// Nothing left to record is a finished backup, even if the commit

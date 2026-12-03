@@ -801,8 +801,30 @@ final class BackupEngine: ObservableObject {
         // physically purged.
         activityDetail = "Checking for deleted photos…"
         await reconcileDeletes(liveIDs: outcome.liveIDs)
+        if includeLiveMotion && canUsePlaintext {
+            activityDetail = "Checking edited Live Photos…"
+            await queueOriginalClips(includeHidden: includeHidden)
+        }
         activityDetail = nil
         phase = .idle
+    }
+
+    /// Edited Live Photos that 1.0.3 or earlier backed up with their edited
+    /// clip get their original clip backed up too (see `OriginalClips`).
+    private func queueOriginalClips(includeHidden: Bool) async {
+        guard let index else { return }
+        let photos = self.photos
+        let scratch = work.plaintext
+        let queued = await Task.detached(priority: .utility) {
+            await OriginalClips.check(index) { id in
+                await photos.originalClipState(
+                    localIdentifier: id, allowHidden: includeHidden,
+                    scratch: scratch.appendingPathComponent("\(UUID().uuidString).clip"))
+            }
+        }.value
+        guard queued > 0 else { return }
+        refreshCounts()
+        appendLog("\(Format.count(queued)) edited Live Photo\(queued == 1 ? " was" : "s were") backed up with \(queued == 1 ? "its" : "their") edited motion clip. The original clip\(queued == 1 ? " is" : "s are") queued now. The edited clip\(queued == 1 ? " stays" : "s stay") in storage.", .info)
     }
 
     // MARK: Repository chain state
@@ -2011,7 +2033,7 @@ final class BackupEngine: ObservableObject {
         }
         guard wasRunning else { return false }   // paused: it stays paused
         guard left == 0 else {
-            let message = "Backup finished, but not everything is recorded yet." + unrecorded
+            let message = "Uploaded, but not recorded yet:" + unrecorded + " You don't need to do anything else."
             show(.failed(message))
             log(message, .warning)
             return false

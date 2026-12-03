@@ -232,6 +232,25 @@ final class PhotoLibrary {
         return try await writeResource(resources[i], of: asset, to: destination)
     }
 
+    /// For `OriginalClips`: whether a Live Photo has been edited, and if so,
+    /// the SHA-256 of its original clip. Edited means Photos holds both the
+    /// original and the edited clip. Anything that can't be read now is
+    /// `.unavailable`, to be looked at again later. `scratch` is a plaintext
+    /// work file, removed before this returns.
+    func originalClipState(localIdentifier: String, allowHidden: Bool,
+                           scratch: URL) async -> OriginalClips.State {
+        guard let asset = try? fetchAsset(localIdentifier, allowHidden: allowHidden) else {
+            return .unavailable
+        }
+        let resources = PHAssetResource.assetResources(for: asset)
+        guard let original = resources.first(where: { $0.type == .pairedVideo }),
+              resources.contains(where: { $0.type == .fullSizePairedVideo }) else { return .unedited }
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        guard (try? await writeResource(original, of: asset, to: scratch)) != nil,
+              let hash = try? Repo.sha256Hex(fileAt: scratch) else { return .unavailable }
+        return .edited(originalHash: hash)
+    }
+
     private func fetchAsset(_ localIdentifier: String, allowHidden: Bool) throws -> PHAsset {
         let options = PHFetchOptions()
         options.includeHiddenAssets = true

@@ -92,7 +92,8 @@ them back. Deterministic for dedup and idempotent uploads; opaque to outsiders.
   backup's history couldn't be read. Then it restores what it can and ends
   with a summary of what was left out. Names that differ only in upper and
   lower case get their own files, as on a Mac or Windows PC they'd overwrite
-  each other.
+  each other. (A restore resumed from a folder an older script started may
+  restore such a file again under its new name.)
 - **Egress-free verification.** One tap lists the bucket's blobs and checks
   every backup exists at the expected size — ~10 requests per 10k objects,
   zero downloads.
