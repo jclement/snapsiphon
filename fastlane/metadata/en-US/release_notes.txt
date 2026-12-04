@@ -1,0 +1,8 @@
+Safer backups and restores.
+
+• A backup now says it's done only after it has recorded everything it uploaded. If that last step fails, you'll see a warning, and the next backup finishes recording.
+• Edited Live Photos now back up their original motion clip. Clips backed up by earlier versions are checked a few at a time, under the same Wi-Fi and battery conditions as uploads.
+• "Clean up now" and Verify can't run at the same time as a backup.
+• A file that Verify finds damaged stays marked for repair until it's repaired.
+• The restore script checks that every download is complete, stops on a network error instead of quietly using an older backup, and tells you at the end if anything was left out.
+• The restore script no longer lets two files whose names differ only in capital letters overwrite each other.
